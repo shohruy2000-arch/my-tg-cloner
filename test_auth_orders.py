@@ -176,8 +176,10 @@ class AuthOrderTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("pin_code", response.json())
         self.assertNotIn("pin_hash", response.json())
         self.assertEqual((await self.client.get("/api/me")).status_code, 200)
+        self.assertNotIn("token", response.json())  # JWT only in the httpOnly cookie
+        token = self.client.cookies.get("access_token")
         self.client.cookies.clear()
-        self.client.headers["Authorization"] = "Bearer " + response.json()["token"]
+        self.client.headers["Authorization"] = "Bearer " + token
         self.assertEqual((await self.client.get("/api/me")).status_code, 200)
 
     async def test_shared_default_does_not_bypass_personal_pin(self):

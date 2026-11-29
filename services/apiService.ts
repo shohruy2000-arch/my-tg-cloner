@@ -24,10 +24,8 @@ async function apiFetch<T>(
   path: string,
   options: RequestInit = {}
 ): Promise<T> {
-  const token = typeof localStorage !== 'undefined' ? localStorage.getItem('auth_token') : null;
   const headers: Record<string, string> = {
     ...(options.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
-    ...(token ? { 'Authorization': `Bearer ${token}` } : {}),
     ...(options.headers as Record<string, string> || {}),
   };
 
@@ -104,9 +102,8 @@ export const apiService = {
   },
 
   productImageBlob: async (filename: string): Promise<Blob> => {
-    const token = localStorage.getItem('auth_token');
     const response = await fetch(`/api/product-images/result/${encodeURIComponent(filename)}`, {
-      credentials: 'include', headers: token ? { Authorization: `Bearer ${token}` } : {},
+      credentials: 'include',
     });
     if (!response.ok) throw new Error('Не удалось загрузить результат генерации.');
     return response.blob();
@@ -309,7 +306,6 @@ export const apiService = {
   /** Быстрый вход по телефону и PIN-коду (без повторного ввода Telegram API/SMS) */
   quickLogin: async (phone: string, pin: string): Promise<{
     status: string;
-    token: string;
     user: string;
     phone: string;
     user_id: string;

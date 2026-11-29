@@ -222,8 +222,7 @@ class TaskExecutionService {
     if (this.pollIntervalId) return;
     const pollOnce = async () => {
       try {
-        const token = typeof localStorage !== 'undefined' ? localStorage.getItem('auth_token') : null;
-        if (!token && typeof localStorage !== 'undefined' && !localStorage.getItem('ghostpost_auth')) {
+        if (typeof localStorage !== 'undefined' && !localStorage.getItem('ghostpost_auth')) {
           return;
         }
 

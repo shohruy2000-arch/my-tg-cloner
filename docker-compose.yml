@@ -23,8 +23,9 @@ services:
       dockerfile: Dockerfile
     container_name: ghostpost_app
     ports:
-      - "5173:5173"   # Лендинг и Панель управления (http://localhost:5173)
-      - "8000:8000"   # FastAPI Backend (http://localhost:8000)
+      # Только localhost: наружу публикуйте через reverse proxy с HTTPS (nginx/caddy), а не прямым портом.
+      - "127.0.0.1:5173:5173"   # Лендинг и Панель управления (http://localhost:5173)
+      - "127.0.0.1:8000:8000"   # FastAPI Backend (http://localhost:8000)
     env_file:
       - .env
     volumes:

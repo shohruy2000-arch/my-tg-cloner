@@ -62,9 +62,6 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
     setLoading(true);
     try {
       const res = await apiService.quickLogin(quickPhone.trim(), quickPin.trim());
-      if (res.token) {
-        localStorage.setItem('auth_token', res.token);
-      }
       localStorage.setItem('ghostpost_auth', 'true');
       localStorage.setItem('gp_phone', res.phone || quickPhone.trim());
 
@@ -129,9 +126,6 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
       });
 
       if (res.status === 'authenticated') {
-        if (res.token) {
-          localStorage.setItem('auth_token', res.token);
-        }
         localStorage.setItem('ghostpost_auth', 'true');
         localStorage.setItem('gp_phone', phone.trim());
         if (onLoginSuccess) onLoginSuccess();

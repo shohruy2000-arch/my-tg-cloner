@@ -54,6 +54,8 @@ function App() {
 
   // Check auth status on load with localStorage persistence
   useEffect(() => {
+    // JWT живёт только в httpOnly cookie; старую копию из прошлых версий удаляем.
+    try { localStorage.removeItem('auth_token'); } catch {}
     const cachedAuth = localStorage.getItem('ghostpost_auth') === 'true';
     if (cachedAuth) {
       setConfig(prev => ({

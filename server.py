@@ -184,6 +184,27 @@ _RATE_LIMITS = {
 }
 
 
+def _cookie_secure(request: Optional[Request]) -> bool:
+    """COOKIE_SECURE=true/false задаёт явно; без него Secure включается, когда запрос пришёл по HTTPS
+    (в том числе через прокси при TRUST_PROXY_HEADERS=true). Локальный http://localhost остаётся рабочим."""
+    explicit = os.getenv("COOKIE_SECURE", "").strip().lower()
+    if explicit:
+        return explicit in ("1", "true", "yes")
+    if request is None:
+        return False
+    if request.url.scheme == "https":
+        return True
+    proto = request.headers.get("x-forwarded-proto", "")
+    return os.getenv("TRUST_PROXY_HEADERS", "false").lower() == "true" and proto.split(",")[0].strip() == "https"
+
+
+def _set_auth_cookie(response: Response, request: Optional[Request], token: str) -> None:
+    response.set_cookie(
+        key=COOKIE_NAME, value=token, httponly=True, samesite="lax",
+        max_age=COOKIE_MAX_AGE, secure=_cookie_secure(request), path="/",
+    )
+
+
 def _client_ip(request) -> str:
     """IP клиента с учётом обратного прокси (nginx и т.п.)."""
     fwd = request.headers.get("x-forwarded-for")
@@ -389,19 +410,13 @@ async def status(
 @app.get("/api/me")
 async def get_current_user_profile(
     response: Response,
+    request: Request,
     current_user: User = Depends(get_current_user),
     access_token: Optional[str] = Cookie(default=None)
 ):
     if not access_token and current_user:
         token = create_access_token(current_user.id, current_user.phone_number)
-        response.set_cookie(
-            key=COOKIE_NAME,
-            value=token,
-            httponly=True,
-            samesite="lax",
-            max_age=COOKIE_MAX_AGE,
-            secure=os.getenv("COOKIE_SECURE", "false").lower() in ("1", "true", "yes"),
-        )
+        _set_auth_cookie(response, request, token)
     return {
         "id": current_user.id,
         "phone_number": current_user.phone_number,
@@ -504,17 +519,9 @@ async def login(req: LoginRequest, response: Response, request: Request):
         if not db_user.is_active:
             raise HTTPException(401, "Пользователь деактивирован")
 
-        # Выдаём JWT в httpOnly cookie — JS не имеет к нему доступа
-        # COOKIE_SECURE=true в проде за HTTPS, иначе браузер не примет cookie по http
+        # Выдаём JWT только в httpOnly cookie — JS не имеет к нему доступа
         token = create_access_token(db_user.id, db_user.phone_number)
-        response.set_cookie(
-            key=COOKIE_NAME,
-            value=token,
-            httponly=True,
-            samesite="lax",
-            max_age=COOKIE_MAX_AGE,
-            secure=os.getenv("COOKIE_SECURE", "false").lower() in ("1", "true", "yes"),
-        )
+        _set_auth_cookie(response, request, token)
 
         # Кладём сессию в кэш per-user клиентов — без обращения к global tg_manager
         await user_clients.register_session(
@@ -571,13 +578,10 @@ async def quick_login(req: QuickLoginRequest, response: Response, request: Reque
         user.last_login_at = datetime.utcnow()
         await session.commit()
         token = create_access_token(user.id, user.phone_number)
-        response.set_cookie(
-            key=COOKIE_NAME, value=token, httponly=True, samesite="lax",
-            max_age=COOKIE_MAX_AGE,
-            secure=os.getenv("COOKIE_SECURE", "false").lower() in ("1", "true", "yes"),
-        )
+        _set_auth_cookie(response, request, token)
+        # Токен в теле ответа больше не отдаём: он живёт только в httpOnly cookie.
         return {
-            "status": "authenticated", "token": token,
+            "status": "authenticated",
             "user": user.username or user.full_name or user.phone_number,
             "phone": user.phone_number, "user_id": user.id,
             "subscription_tier": user.subscription_tier, "is_admin": user.is_admin,
@@ -1084,7 +1088,7 @@ async def logout(
 ):
     # Стираем cookie + отключаем Telegram-клиента ТОЛЬКО этого пользователя.
     # Глобальная системная сессия (для бота заказов) не трогается.
-    response.delete_cookie(key=COOKIE_NAME, samesite="lax")
+    response.delete_cookie(key=COOKIE_NAME, samesite="lax", path="/")
     try:
         current_user = await get_current_user(access_token, authorization)
         await user_clients.disconnect_user(current_user.id)
@@ -1116,7 +1120,7 @@ def clean_channel_identifier(channel_str: str) -> str:
 # ДЕДУПЛИКАЦИЯ: Память опубликованных постов
 # ============================================================
 
-PUBLISHED_POST_KEYS = set()    # Набор видов: "{clean_src}:{msg_id}"
+PUBLISHED_POST_KEYS = set()    # "{user_id}|{dest}|{clean_src}:{msg_id}" — своя память у каждого пользователя и канала
 PUBLISHED_TEXT_HASHES = set()  # Хэши текстов
 PUBLISHED_IMAGE_HASHES: List[dict] = []  # [{"time": datetime, "hash": ImageHash, "key": str}]
 
@@ -1129,7 +1133,7 @@ def get_simple_hash(text: str) -> str:
     return hashlib.md5(clean[:300].encode('utf-8')).hexdigest()
 
 
-def is_visual_duplicate(image_path: str, max_age_hours: int = 24, max_distance: int = 8) -> bool:
+def is_visual_duplicate(image_path: str, max_age_hours: int = 24, max_distance: int = 8, scope: str = "") -> bool:
     """
     Проверяет, выкладывалось ли визуально идентичное фото за последние 24 часа.
     Использует dhash/phash через ImageHash.
@@ -1155,6 +1159,8 @@ def is_visual_duplicate(image_path: str, max_age_hours: int = 24, max_distance: 
         PUBLISHED_IMAGE_HASHES = [item for item in PUBLISHED_IMAGE_HASHES if item["time"] > cutoff]
 
         for item in PUBLISHED_IMAGE_HASHES:
+            if item.get("scope", "") != scope:
+                continue
             distance = new_hash - item["hash"]
             if distance <= max_distance:
                 logger.info(f"[Visual Deduplication] Duplicate photo detected! Distance {distance} <= {max_distance} (key: {item.get('key')})")
@@ -1165,7 +1171,7 @@ def is_visual_duplicate(image_path: str, max_age_hours: int = 24, max_distance: 
         return False
 
 
-def register_image_hash(image_path: str, key: str = ""):
+def register_image_hash(image_path: str, key: str = "", scope: str = ""):
     """Регистрирует хэш фото в глобальной памяти за последние 24 часа."""
     if not os.path.exists(image_path):
         return
@@ -1179,7 +1185,7 @@ def register_image_hash(image_path: str, key: str = ""):
 
         with Image.open(image_path) as img:
             h = imagehash.phash(img)
-        PUBLISHED_IMAGE_HASHES.append({"time": datetime.utcnow(), "hash": h, "key": key})
+        PUBLISHED_IMAGE_HASHES.append({"time": datetime.utcnow(), "hash": h, "key": key, "scope": scope})
         logger.info(f"[Visual Deduplication] Registered photo hash for key: {key}")
     except Exception as e:
         logger.warning(f"[Visual Deduplication] Failed to register image hash for {image_path}: {e}")
@@ -1371,8 +1377,12 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
         req.text = sanitize_donor_text(req.text, allowed_bot=req.bot_username)
 
         # 1. Защита от дубликатов: Проверка по ID поста и хешу текста
-        msg_key = f"{clean_src}:{req.msg_id}" if clean_src and req.msg_id else None
-        text_hash = get_simple_hash(req.text)
+        # Память дубликатов своя у каждого пользователя и канала назначения:
+        # чужая публикация того же донорского поста не блокирует твою.
+        dedup_scope = f"{current_user.id}|{clean_dest}"
+        msg_key = f"{dedup_scope}|{clean_src}:{req.msg_id}" if clean_src and req.msg_id else None
+        raw_text_hash = get_simple_hash(req.text)
+        text_hash = f"{dedup_scope}|{raw_text_hash}" if raw_text_hash else None
 
         if msg_key and msg_key in PUBLISHED_POST_KEYS:
             logger.info(f"[Deduplication] Skip duplicate post key: {msg_key}")
@@ -1455,7 +1465,7 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
                             if req.article_code:
                                 is_photo_dup = False
                                 for f_path in media_files:
-                                    if is_visual_duplicate(f_path, max_age_hours=24, max_distance=8):
+                                    if is_visual_duplicate(f_path, max_age_hours=24, max_distance=8, scope=dedup_scope):
                                         is_photo_dup = True
                                         break
 
@@ -1633,7 +1643,7 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
                             if msg_key: PUBLISHED_POST_KEYS.add(msg_key)
                             if text_hash: PUBLISHED_TEXT_HASHES.add(text_hash)
                             for f_path in media_files:
-                                register_image_hash(f_path, key=msg_key or req.article_code or "")
+                                register_image_hash(f_path, key=msg_key or req.article_code or "", scope=dedup_scope)
 
                             return {"status": "sent", "has_media": True, "media_count": len(media_files), "sent_msg_id": sent_msg_id, "telegram_post_url": post_url}
                         finally:
