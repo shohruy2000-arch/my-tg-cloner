@@ -261,7 +261,7 @@ class AuthOrderTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_bot_order_save_then_api_list_and_change_status(self):
         async with async_session() as db:
-            db.add(ArticleItem(id="test-product", article_code="ART-TEST", title="Test product", price="1000"))
+            db.add(ArticleItem(id="test-product", user_id=self.user.id, article_code="ART-TEST", title="Test product", price="1000"))
             await db.commit()
         # Load the exact persistence function, excluding bot module's import-time startup.
         source = Path(__file__).with_name("order_bot_handler.py").read_text(encoding="utf-8")
@@ -269,7 +269,7 @@ class AuthOrderTests(unittest.IsolatedAsyncioTestCase):
         nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in ("_save_order", "generate_supplier_text")]
         sync_engine = create_engine("sqlite:///" + _database.as_posix())
         namespace = {"Session": Session, "engine": sync_engine, "select": select,
-                     "ArticleItem": ArticleItem, "Order": Order, "Optional": Optional,
+                     "ArticleItem": ArticleItem, "Order": Order, "Optional": Optional, "OWNER_ID": self.user.id,
                      "logger": logging.getLogger("offline-bot-test")}
         try:
             exec(compile(ast.Module(body=nodes, type_ignores=[]), "order_bot_handler.py", "exec"), namespace)

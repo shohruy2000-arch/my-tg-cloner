@@ -21,7 +21,13 @@ from database.models import UserImageSettings
 from database.session import get_db
 
 router = APIRouter(prefix="/api/product-images", tags=["product images"])
-MODEL = "gpt-image-2.5"
+MODEL = "gpt-image-2.5"  # Tooken Club (выбор пользователя, коммит 95e0145)
+# Модель для каждого провайдера: в каталоге Zapro/OpenAI проверен gpt-image-2, не 2.5.
+MODELS = {"tooken": "gpt-image-2.5", "openai": "gpt-image-2", "zapro": "gpt-image-2"}
+
+
+def model_for(provider) -> str:
+    return MODELS.get(provider or "tooken", MODEL)
 MAX_BYTES = 10 * 1024 * 1024
 ROOT = Path(__file__).resolve().parents[1] / "private_image_previews"
 _busy = False
@@ -42,7 +48,7 @@ class ImageSettingsRequest(BaseModel):
 
 
 def public_settings(row):
-    return {"provider": row.provider if row else "tooken", "model": MODEL,
+    return {"provider": row.provider if row else "tooken", "model": model_for(row.provider if row else "tooken"),
             "key_configured": bool(row and row.key_encrypted),
             "enabled": bool(row and row.enabled), "daily_limit": row.daily_limit if row else 20}
 
@@ -119,7 +125,7 @@ async def check_settings(user=Depends(get_current_user), db: AsyncSession = Depe
         if response.status_code != 200:
             raise HTTPException(502, "Провайдер отклонил проверку. Проверьте ключ, его группу и права.")
         catalog = response.json().get("data", [])
-        available = any(isinstance(item, dict) and item.get("id") == MODEL for item in catalog)
+        available = any(isinstance(item, dict) and item.get("id") == model_for(provider) for item in catalog)
         return {"available": available, "message": "GPT Image 2 доступен в каталоге ключа. Генерация с референсами проверяется первым запуском." if available else "GPT Image 2 отсутствует в каталоге этого ключа. Проверьте группу ключа у провайдера."}
     except (httpx.HTTPError, ValueError, TypeError, AttributeError):
         raise HTTPException(502, "Не удалось получить каталог провайдера. Платная генерация не выполнялась.")
@@ -182,7 +188,7 @@ async def edit_product(client, key, product, avatar, scene, quality, provider="o
             PROVIDERS[provider] + "/images/generations",
             headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
             json={
-                "model": MODEL,
+                "model": model_for(provider),
                 "prompt": prompt,
                 "n": 1,
                 "size": "1024x1024",
@@ -193,7 +199,7 @@ async def edit_product(client, key, product, avatar, scene, quality, provider="o
         response = await client.post(
             PROVIDERS[provider] + "/images/edits",
             headers={"Authorization": "Bearer " + key},
-            data={"model": MODEL, "prompt": prompt, "n": "1", "size": "1024x1536",
+            data={"model": model_for(provider), "prompt": prompt, "n": "1", "size": "1024x1536",
                   "quality": quality, "output_format": "png",
                   **({"response_format": "b64_json"} if provider == "zapro" else {})},
             files=[("image[]", ("product." + product_ext, product, product_mime)),
@@ -222,7 +228,7 @@ async def image_status(user=Depends(get_current_user), db: AsyncSession = Depend
     ready, _, limit, provider = await resolve_configuration(db, user.id)
     today = time.strftime("%Y-%m-%d", time.gmtime())
     used = _attempts.get((str(user.id), today), 0)
-    return {"model": MODEL, "provider": provider, "ready": ready, "remaining": max(0, limit - used)}
+    return {"model": model_for(provider), "provider": provider, "ready": ready, "remaining": max(0, limit - used)}
 
 
 @router.post("/preview")
@@ -271,7 +277,7 @@ async def preview(
         raise HTTPException(409, "Уже идёт генерация фото. Дождитесь завершения.")
     _busy = True
     results = []
-    job = {"model": MODEL, "provider": provider, "status": "running", "results": results}
+    job = {"model": model_for(provider), "provider": provider, "status": "running", "results": results}
     # Record before the first paid request: a retry with this ID cannot charge again.
     _jobs[job_key] = (now, job)
     try:

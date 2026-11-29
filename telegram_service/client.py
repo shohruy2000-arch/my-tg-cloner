@@ -79,6 +79,11 @@ class TelegramManager:
 
     async def restore(self) -> bool:
         """Пробует восстановить прошлую авторизацию. True — пользователь уже вошёл."""
+        if os.getenv("LEGACY_SYSTEM_SESSION", "false").lower() != "true":
+            # Общий системный аккаунт отключён: пользователи работают через свои сессии из БД.
+            if os.path.exists(SESSION_STORE):
+                logger.warning("user_session.json найден, но не загружается (LEGACY_SYSTEM_SESSION=false). Файл можно удалить.")
+            return False
         data = self._load_session_data()
         if not data:
             logger.info("No saved session. Waiting for credentials from the website.")
@@ -181,18 +186,17 @@ class TelegramManager:
 
         me = await client.get_me()
 
-        # Вошедший клиент становится системным (бот заказов / legacy-пути),
-        # параллельные входы других номеров продолжают жить в _pending
-        self.client = client
-        self.api_id = entry["api_id"]
-        self.api_hash = entry["api_hash"]
-        self.phone = clean_phone
-        self.phone_code_hash = None
+        # Безопасность: вошедший аккаунт НЕ становится общим системным клиентом
+        # и не пишется в user_session.json открытым текстом. Сессия уходит в БД
+        # (зашифрованно) и в per-user кэш user_clients; временный клиент закрываем,
+        # чтобы один auth key не работал из двух соединений.
         self._pending.pop(clean_phone, None)
-        self._save_session()
-
         full_name = f"{me.first_name or ''} {me.last_name or ''}".strip() or me.username or clean_phone
         session_str = client.session.save()
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
 
         user_info = {
             "telegram_user_id": me.id,
@@ -200,8 +204,8 @@ class TelegramManager:
             "username": me.username or "",
             "full_name": full_name,
             "session_string": session_str,
-            "api_id": self.api_id,
-            "api_hash": self.api_hash,
+            "api_id": entry["api_id"],
+            "api_hash": entry["api_hash"],
         }
 
         logger.info(f"Telegram login successful: {me.username or full_name} (ID: {me.id})")
@@ -305,11 +309,7 @@ class UserClientManager:
         api_hash = _try_decrypt(user.tg_api_hash_encrypted)
 
         if not session_str or not api_id or not api_hash:
-            if tg_manager.client and await tg_manager.is_authorized():
-                self._evict_if_full()
-                self._clients[user.id] = tg_manager.client
-                logger.info(f"[UserClients] Reusing active tg_manager client for user {user.id}")
-                return tg_manager.client
+            # Никогда не отдаём чужой (системный) аккаунт пользователю без своей сессии.
             raise ValueError(
                 "Сессия Telegram не найдена. Войдите заново на вкладке «Аккаунт Telegram»."
             )

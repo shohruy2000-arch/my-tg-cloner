@@ -275,10 +275,8 @@ class ProjectBrain:
                 raise RuntimeError(f"Владелец проекта {user_id} не найден")
             client = await user_clients.get_client(user)
         else:
-            from telegram_service.client import tg_manager
-            if not await tg_manager.is_authorized():
-                raise RuntimeError("Telegram не авторизован")
-            client = tg_manager.client
+            # Без владельца не публикуем: общий системный аккаунт больше не используется.
+            raise RuntimeError("У проекта нет владельца — публикация от общего аккаунта запрещена")
 
         # Скачиваем медиа если пост содержал медиа (полная поддержка альбомов!)
         media_files = []

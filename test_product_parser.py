@@ -160,7 +160,7 @@ class ProductParserTests(unittest.IsolatedAsyncioTestCase):
         import server
         from database.models import OrderBotConfig
         async with self.sessions() as db:
-            db.add(OrderBotConfig(bot_token="offline-dummy", bot_username="offline_order_bot"))
+            db.add(OrderBotConfig(user_id=self.user.id, bot_token="offline-dummy", bot_username="offline_order_bot"))
             await db.commit()
         req = parser.ParserStart(request_id=uuid.uuid4(), donors=["@d"], targets=["@t"], module="store", create_articles=True, prompt="Продающий текст")
         with patch("database.session.async_session", self.sessions), patch.object(server, "ai_rewrite", AsyncMock(return_value={"rewritten_text": "Кожаная сумка\nЦена 1000 руб.\nРазмеры 24×18 см"})), patch.object(server, "create_article", AsyncMock(return_value={"article_id": "offline-article", "article_code": "ART-0001"})) as create:

@@ -33,7 +33,9 @@ import shutil
 import uuid
 import asyncio
 from contextlib import asynccontextmanager
-from typing import Optional, Literal, List
+from typing import Optional, Literal, List, Dict
+import hashlib
+import re
 
 import uvicorn
 from dotenv import load_dotenv
@@ -41,7 +43,7 @@ from fastapi import FastAPI, HTTPException, Depends, Response, Cookie, Request, 
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select, and_, func, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -158,7 +160,8 @@ app.add_middleware(
 )
 
 os.makedirs("temp_media", exist_ok=True)
-app.mount("/temp_media", StaticFiles(directory="temp_media"), name="temp_media")
+# /temp_media больше не раздаётся статикой: там скачанные медиа пользователей и логи.
+# Превью отдаются через авторизованные /api/watermark/* и /api/product-images/*.
 
 
 # ============================================================
@@ -271,9 +274,9 @@ class SendRequest(BaseModel):
 
 
 class RewriteRequest(BaseModel):
-    text: str
-    prompt: str
-    system_prompt: Optional[str] = None
+    text: str = Field(max_length=20000)
+    prompt: str = Field(max_length=8000)
+    system_prompt: Optional[str] = Field(default=None, max_length=8000)
     mode: Literal["news", "product"] = "news"
     project_id: Optional[str] = None  # Если указан, используем AiKeyManager
 
@@ -456,6 +459,22 @@ async def request_code(req: AuthCodeRequest, request: Request):
         raise HTTPException(status_code=500, detail=f"Ошибка Telegram: {e}")
 
 
+async def _registration_allowed(phone: Optional[str], telegram_user_id: Optional[int]) -> bool:
+    """ALLOW_REGISTRATION=false закрывает вход новым аккаунтам; существующие пользователи входят как раньше.
+    Исключение — пустая БД: первый пользователь становится админом."""
+    if os.getenv("ALLOW_REGISTRATION", "true").lower() in ("1", "true", "yes"):
+        return True
+    from database.session import async_session
+    from sqlalchemy import or_
+    conditions = [User.phone_number == (phone or "").strip()]
+    if telegram_user_id:
+        conditions.append(User.telegram_user_id == telegram_user_id)
+    async with async_session() as s:
+        if (await s.execute(select(User.id).where(or_(*conditions)).limit(1))).first():
+            return True
+        return not (await s.execute(select(User.id).limit(1))).first()
+
+
 @app.post("/auth/login")
 async def login(req: LoginRequest, response: Response, request: Request):
     retry = check_rate_limit(request)
@@ -471,6 +490,8 @@ async def login(req: LoginRequest, response: Response, request: Request):
 
         # Регистрация / обновление профиля в БД
         from database.session import get_or_create_user
+        if not await _registration_allowed(me_info.get("phone_number") or req.phone, me_info.get("telegram_user_id")):
+            raise HTTPException(403, "Регистрация новых пользователей закрыта. Обратитесь к администратору.")
         db_user = await get_or_create_user(
             phone_number=me_info.get("phone_number") or req.phone,
             telegram_user_id=me_info.get("telegram_user_id"),
@@ -675,7 +696,7 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
         bot_username = ""
         try:
             async with async_session() as db:
-                cfg_res = await db.execute(select(OrderBotConfig).limit(1))
+                cfg_res = await db.execute(select(OrderBotConfig).where(OrderBotConfig.user_id == user_id).limit(1))
                 cfg_obj = cfg_res.scalar_one_or_none()
                 if cfg_obj and cfg_obj.bot_username:
                     bot_username = cfg_obj.bot_username.replace("@", "").strip()
@@ -882,6 +903,7 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
                     from database.models import MiniAppPost
                     async with async_session() as db:
                         db.add(MiniAppPost(
+                            user_id=user_id,
                             title=processed_text.split("\n")[0][:120] or f"Товар #{i + 1}",
                             text=processed_text,
                             price=f"{calculated['retail']} {currency}" if calculated.get("retail") else None,
@@ -1301,7 +1323,7 @@ async def batch_fetch(req: FetchRequest, current_user: User = Depends(get_curren
                     temp_dl = os.path.join(os.getcwd(), "temp_media", f"tmp_batch_{m.id}.jpg")
                     dl = await client.download_media(m, file=temp_dl)
                     if dl and _is_valid_image_file(dl):
-                        latest_pin = os.path.join(os.getcwd(), "temp_media", "latest_parsed_garment.jpg")
+                        latest_pin = _user_latest_garment_path(current_user.id)
                         shutil.copy(dl, latest_pin)
                         try:
                             os.remove(dl)
@@ -1421,7 +1443,7 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
 
                     if media_files:
                         try:
-                            latest_pin = os.path.join(temp_dir, "latest_parsed_garment.jpg")
+                            latest_pin = _user_latest_garment_path(current_user.id)
                             for mf in media_files:
                                 if _is_valid_image_file(mf):
                                     shutil.copy(mf, latest_pin)
@@ -1503,7 +1525,7 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
                                 try:
                                     from database.session import async_session
                                     async with async_session() as s_art:
-                                        art_res = await s_art.execute(select(ArticleItem).where(ArticleItem.article_code == req.article_code))
+                                        art_res = await s_art.execute(select(ArticleItem).where(ArticleItem.article_code == req.article_code, ArticleItem.user_id == current_user.id))
                                         art_obj = art_res.scalar_one_or_none()
                                         if art_obj:
                                             art_obj.target_channel = clean_dest
@@ -1524,6 +1546,7 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
 
                                 async with async_session() as s_p:
                                     p_item = ParsedPostItem(
+                                        user_id=current_user.id,
                                         title=first_line,
                                         original_text=req.text,
                                         processed_text=req.text,
@@ -1578,6 +1601,7 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
                                             try:
                                                 async with async_session() as s_vid:
                                                     v_item = ParsedPostItem(
+                                                        user_id=current_user.id,
                                                         title=f"🎬 [Видео-обзор] {first_line_title}",
                                                         original_text=req.text,
                                                         processed_text=req.text,
@@ -1639,7 +1663,7 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
             try:
                 from database.session import async_session
                 async with async_session() as s_art:
-                    art_res = await s_art.execute(select(ArticleItem).where(ArticleItem.article_code == req.article_code))
+                    art_res = await s_art.execute(select(ArticleItem).where(ArticleItem.article_code == req.article_code, ArticleItem.user_id == current_user.id))
                     art_obj = art_res.scalar_one_or_none()
                     if art_obj:
                         art_obj.target_channel = clean_dest
@@ -1657,6 +1681,7 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
 
             async with async_session() as s_p:
                 p_item = ParsedPostItem(
+                    user_id=current_user.id,
                     title=first_line,
                     original_text=req.text,
                     processed_text=req.text,
@@ -1715,92 +1740,61 @@ def _is_valid_image_file(path: str) -> bool:
         return False
 
 
-async def get_latest_parsed_garment(channel: Optional[str] = None) -> Optional[str]:
-    """
-    Находит последнюю запарсенную картинку товара:
-    1. Если указан канал-донор — скачивает самое свежее ФОТО (пропуская видео и текстовые посты).
-    2. Проверяет специальный кэш temp_media/latest_parsed_garment.jpg на валидность.
-    3. Сканирует temp_media/ на предмет самых свежих валидных картинок.
-    4. Fallback на качественное студийное фото товара.
-    """
-    import glob
-    temp_dir = os.path.join(os.getcwd(), "temp_media")
-    os.makedirs(temp_dir, exist_ok=True)
-    latest_pin = os.path.join(temp_dir, "latest_parsed_garment.jpg")
+def _user_media_dir(user_id) -> str:
+    """Закрытая папка превью конкретного пользователя (не раздаётся статикой)."""
+    digest = hashlib.sha256(str(user_id).encode("utf-8")).hexdigest()[:24]
+    path = os.path.join(os.getcwd(), "temp_media", "user_previews", digest)
+    os.makedirs(path, exist_ok=True)
+    return path
 
-    # 1. Если передан канал — скачиваем фото из самого последнего поста канала
-    if channel and tg_manager.client and await tg_manager.is_authorized():
+
+def _user_latest_garment_path(user_id) -> str:
+    return os.path.join(_user_media_dir(user_id), "latest_parsed_garment.jpg")
+
+
+async def get_latest_parsed_garment(user: User, channel: Optional[str] = None) -> Optional[str]:
+    """
+    Последнее фото товара ТОЛЬКО этого пользователя:
+    1. Если указан канал — скачивает свежее фото через Telegram-клиент самого пользователя.
+    2. Иначе — кэш последнего фото, запарсенного этим пользователем.
+    Чужие файлы temp_media и системный Telegram-аккаунт не используются.
+    """
+    latest_pin = _user_latest_garment_path(user.id)
+
+    if channel:
         try:
-            clean_ch = channel.lstrip('@').strip()
-            ch_entity = int(clean_ch) if clean_ch.lstrip('-').isdigit() else clean_ch
-            async for msg in tg_manager.client.iter_messages(ch_entity, limit=20):
-                if msg.photo:
-                    temp_dl = os.path.join(temp_dir, f"dl_garment_{msg.id}.jpg")
-                    dl = await tg_manager.client.download_media(msg, file=temp_dl)
+            client = await user_clients.get_client(user)
+        except ValueError as e:
+            raise HTTPException(status_code=401, detail=str(e))
+        try:
+            ch_entity = await client.get_entity(clean_channel_identifier(channel))
+            async for msg in client.iter_messages(ch_entity, limit=20):
+                if not msg.photo:
+                    continue
+                temp_dl = os.path.join(_user_media_dir(user.id), f"dl_garment_{uuid.uuid4().hex}.jpg")
+                dl = await client.download_media(msg, file=temp_dl)
+                try:
                     if dl and _is_valid_image_file(dl):
                         shutil.copy(dl, latest_pin)
-                        try:
-                            os.remove(dl)
-                        except Exception:
-                            pass
-                        logger.info(f"[VTON] Downloaded latest garment photo from channel '{channel}': {latest_pin} ({os.path.getsize(latest_pin)} bytes)")
                         return latest_pin
-                    elif dl and os.path.exists(dl):
+                finally:
+                    if dl and os.path.exists(dl):
                         try:
                             os.remove(dl)
                         except Exception:
                             pass
+        except HTTPException:
+            raise
         except Exception as dl_err:
-            logger.warning(f"[VTON] Could not fetch latest photo directly from channel '{channel}': {dl_err}")
+            logger.warning(f"[Watermark] Could not fetch latest photo from channel '{channel}': {dl_err}")
 
-    # 2. Если есть зафиксированный файл последней запарсенной вещи — проверяем его валидность
     if _is_valid_image_file(latest_pin):
         return latest_pin
-    elif os.path.exists(latest_pin):
-        try:
-            os.remove(latest_pin)
-        except Exception:
-            pass
-
-    # 3. Сканируем папки temp_media на предмет самых свежих картинок
-    search_dirs = [
-        os.path.join(os.getcwd(), "temp_media"),
-        os.path.join(os.getcwd(), "temp_media", "article_thumbs"),
-        os.path.join(os.getcwd(), "temp_media", "bot_preview"),
-    ]
-    candidates = []
-    for s_dir in search_dirs:
-        if not os.path.exists(s_dir):
-            continue
-        for ext in ("*.jpg", "*.jpeg", "*.png", "*.webp"):
-            for f in glob.glob(os.path.join(s_dir, ext)):
-                f_norm = f.replace("\\", "/")
-                if "vton_results" in f_norm or "model_base" in f_norm or "test_sample" in f_norm or "dl_garment_" in f_norm:
-                    continue
-                try:
-                    candidates.append((f, os.path.getmtime(f), os.path.getsize(f)))
-                except Exception:
-                    pass
-
-    if candidates:
-        candidates.sort(key=lambda x: x[1], reverse=True)
-        for path, _, size in candidates:
-            if size > 10000 and _is_valid_image_file(path):
-                try:
-                    shutil.copy(path, latest_pin)
-                except Exception:
-                    pass
-                return path
-
-    # 4. Fallback на демо фото
-    fallback = os.path.join(os.getcwd(), "temp_media", "bot_preview", "photo_2026-08-14_20-26-49 (1).jpg")
-    if _is_valid_image_file(fallback):
-        return fallback
-
     return None
 
 
 class WatermarkPreviewRequest(BaseModel):
+    # Поле оставлено для совместимости клиента; произвольные пути больше не принимаются.
     garment_path: Optional[str] = "latest"
     description: Optional[str] = "НАШ МАГАЗИН"
     channel: Optional[str] = None
@@ -1813,71 +1807,98 @@ class WatermarkPreviewRequest(BaseModel):
 @app.post("/api/vton/preview")
 async def watermark_preview(
     req: WatermarkPreviewRequest,
+    current_user: User = Depends(get_current_user),
 ):
     """
-    Очищает последнее запарсенное фото из канала-донора от водяных знаков
-    и накладывает стильный шильдик магазина с сохранением 100% качества.
+    Очищает последнее запарсенное этим пользователем фото от водяных знаков
+    и накладывает шильдик магазина. Результат доступен только владельцу.
     """
-    target_path = None
-    if req.garment_path and req.garment_path not in ("latest", "", "default"):
-        p = os.path.abspath(req.garment_path)
-        if os.path.exists(p):
-            target_path = p
-        else:
-            p_rel = os.path.join(os.getcwd(), req.garment_path)
-            if os.path.exists(p_rel):
-                target_path = p_rel
-
+    target_path = await get_latest_parsed_garment(current_user, req.channel)
     if not target_path:
-        target_path = await get_latest_parsed_garment(req.channel)
-
-    if not target_path or not os.path.exists(target_path):
         raise HTTPException(status_code=404, detail="Нет запарсенных изображений для очистки. Укажите канал-донор или спарсите посты.")
-
-    logger.info(f"[Watermark Preview] Cleaning latest parsed image: {target_path}")
 
     from core.watermark_cleaner import watermark_cleaner
     brand_name = req.brand_text if req.brand_text is not None else req.description
-    result = watermark_cleaner.clean_image(
+    result = await asyncio.to_thread(
+        watermark_cleaner.clean_image,
         target_path,
         mode=req.mode or "hybrid",
         brand_text=brand_name,
-        position=req.position or "auto"
+        position=req.position or "auto",
     )
     if not result or not os.path.exists(result):
         raise HTTPException(status_code=500, detail="Ошибка очистки водяного знака")
 
-    filename = os.path.basename(result)
-    rel_garment = os.path.relpath(target_path, os.getcwd()).replace("\\", "/")
+    # Переносим результат в закрытую папку владельца
+    ext = os.path.splitext(result)[1].lower() or ".png"
+    filename = f"{uuid.uuid4().hex}{ext}"
+    dest = os.path.join(_user_media_dir(current_user.id), filename)
+    if os.path.abspath(result) == os.path.abspath(target_path):
+        shutil.copy(result, dest)  # очистка вернула исходник — не трогаем оригинал
+    else:
+        shutil.move(result, dest)
+
     return {
         "status": "success",
-        "result_path": result,
-        "preview_url": f"/api/vton/result/{filename}",
-        "garment_url": f"/{rel_garment}"
+        "result_path": filename,
+        "preview_url": f"/api/watermark/result/{filename}",
+        "garment_url": "/api/watermark/source",
     }
+
+
+_PREVIEW_NAME_RE = re.compile(r"^[0-9a-f]{32}\.(png|jpg|jpeg|webp)$")
 
 
 @app.get("/api/watermark/result/{filename}")
 @app.get("/api/vton/result/{filename}")
-async def get_cleaned_or_vton_result(filename: str):
-    """Отдаёт очищенное фото или результат обработки для браузера."""
-    import glob
-    safe_name = os.path.basename(filename)
-    search_dirs = [
-        os.path.join(os.getcwd(), "temp_media", "cleaned_results"),
-        os.path.join(os.getcwd(), "temp_media", "vton_results"),
-    ]
-    for d in search_dirs:
-        p = os.path.join(d, safe_name)
-        if os.path.exists(p):
-            return FileResponse(p)
+async def get_cleaned_or_vton_result(filename: str, current_user: User = Depends(get_current_user)):
+    """Отдаёт очищенное фото только его владельцу."""
+    if not _PREVIEW_NAME_RE.match(filename):
+        raise HTTPException(status_code=404, detail="Изображение не найдено")
+    p = os.path.join(_user_media_dir(current_user.id), filename)
+    if not os.path.isfile(p):
+        raise HTTPException(status_code=404, detail="Изображение не найдено")
+    return FileResponse(p, headers={"Cache-Control": "private, no-store"})
 
-    raise HTTPException(status_code=404, detail="Изображение не найдено")
+
+@app.get("/api/watermark/source")
+async def get_watermark_source(current_user: User = Depends(get_current_user)):
+    """Исходное фото для сравнения в превью — только своё."""
+    p = _user_latest_garment_path(current_user.id)
+    if not _is_valid_image_file(p):
+        raise HTTPException(status_code=404, detail="Изображение не найдено")
+    return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
 
 
 # ============================================================
 # AI endpoints
 # ============================================================
+
+# Суточный лимит рерайтов на общем ключе из .env (на пользователя). 0 — без лимита.
+# Админы не ограничиваются. Счётчик хранится в БД и переживает перезапуск.
+PLATFORM_AI_DAILY_LIMIT = int(os.getenv("PLATFORM_AI_DAILY_LIMIT", "300"))
+
+
+async def _consume_env_ai_quota(db: AsyncSession, user_id: str) -> None:
+    from datetime import date as _date
+    user = await db.get(User, user_id)
+    if not user or not user.is_active:
+        raise HTTPException(status_code=401, detail="Пользователь не найден или деактивирован")
+    if user.is_admin or PLATFORM_AI_DAILY_LIMIT <= 0:
+        return
+    today = str(_date.today())
+    if user.ai_rewrites_reset_date != today:
+        user.ai_rewrites_today = 0
+        user.ai_rewrites_reset_date = today
+    used = user.ai_rewrites_today or 0
+    if used >= PLATFORM_AI_DAILY_LIMIT:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Дневной лимит AI-рерайтов исчерпан ({used}/{PLATFORM_AI_DAILY_LIMIT}). Попробуйте завтра или подключите свой ключ.",
+        )
+    user.ai_rewrites_today = used + 1
+    await db.commit()
+
 
 @app.post("/api/ai/rewrite")
 async def ai_rewrite(
@@ -1916,6 +1937,7 @@ async def ai_rewrite(
                 default_key = get_default_ai_key()
                 if not default_key:
                     raise HTTPException(status_code=503, detail="AI-ключи не настроены. Добавьте TOOKEN_API_KEY, ZAPRO_API_KEY или GEMINI_API_KEY в .env.")
+                await _consume_env_ai_quota(db, current_user.id)
                 resolved_key = default_key
             else:
                 raise HTTPException(status_code=503, detail=err.split("|", 1)[-1])
@@ -1925,6 +1947,7 @@ async def ai_rewrite(
         default_key = get_default_ai_key()
         if not default_key:
             raise HTTPException(status_code=503, detail="AI API не настроен. Добавьте TOOKEN_API_KEY, ZAPRO_API_KEY или GEMINI_API_KEY в .env.")
+        await _consume_env_ai_quota(db, current_user.id)
         resolved_key = default_key
 
     try:
@@ -2743,6 +2766,7 @@ async def create_article(req: ArticleCreateRequest, db: AsyncSession = Depends(g
     clean_title = sanitize_donor_text(req.title or article_code)
 
     article = ArticleItem(
+        user_id=current_user.id,
         article_code=article_code,
         title=clean_title,
         description=clean_desc,
@@ -2768,7 +2792,7 @@ async def create_article(req: ArticleCreateRequest, db: AsyncSession = Depends(g
     bot_username_val = "YourOrderBot"
     try:
         from sqlalchemy import text as sa_text
-        cfg_result = await db.execute(select(OrderBotConfig).limit(1))
+        cfg_result = await db.execute(select(OrderBotConfig).where(OrderBotConfig.user_id == current_user.id).limit(1))
         cfg = cfg_result.scalar_one_or_none()
         if cfg and cfg.bot_username:
             bot_username_val = cfg.bot_username.replace('@', '')
@@ -2786,7 +2810,7 @@ async def create_article(req: ArticleCreateRequest, db: AsyncSession = Depends(g
 async def list_articles(db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Получить список всех товаров-артикулов с ссылками на донора и целевой канал."""
     result = await db.execute(
-        select(ArticleItem).order_by(ArticleItem.created_at.desc()).limit(200)
+        select(ArticleItem).where(ArticleItem.user_id == current_user.id).order_by(ArticleItem.created_at.desc()).limit(200)
     )
     items = result.scalars().all()
     return {
@@ -2842,7 +2866,7 @@ async def list_parsed_posts(
     current_user: User = Depends(get_current_user)
 ):
     """Возвращает список всех запарсенных новостей/постов с прямыми ссылками на донора и наш канал."""
-    query = select(ParsedPostItem).order_by(ParsedPostItem.created_at.desc())
+    query = select(ParsedPostItem).where(ParsedPostItem.user_id == current_user.id).order_by(ParsedPostItem.created_at.desc())
     if source_channel:
         query = query.where(ParsedPostItem.source_channel.ilike(f"%{source_channel}%"))
     if target_channel:
@@ -2851,7 +2875,7 @@ async def list_parsed_posts(
     result = await db.execute(query.limit(limit).offset(offset))
     items = result.scalars().all()
 
-    count_res = await db.execute(select(func.count(ParsedPostItem.id)))
+    count_res = await db.execute(select(func.count(ParsedPostItem.id)).where(ParsedPostItem.user_id == current_user.id))
     total_count = count_res.scalar_one() or 0
 
     return {
@@ -2888,7 +2912,7 @@ async def list_parsed_posts(
 @app.delete("/api/parsed_posts/{post_id}")
 async def delete_parsed_post(post_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Удалить запись о запарсенном посте из архива."""
-    result = await db.execute(select(ParsedPostItem).where(ParsedPostItem.id == post_id))
+    result = await db.execute(select(ParsedPostItem).where(ParsedPostItem.id == post_id, ParsedPostItem.user_id == current_user.id))
     post = result.scalar_one_or_none()
     if not post:
         raise HTTPException(status_code=404, detail="Пост не найден")
@@ -2900,7 +2924,7 @@ async def delete_parsed_post(post_id: str, db: AsyncSession = Depends(get_db), c
 @app.delete("/api/parsed_posts")
 async def clear_all_parsed_posts(db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Очистить весь архив запарсенных постов."""
-    await db.execute(delete(ParsedPostItem))
+    await db.execute(delete(ParsedPostItem).where(ParsedPostItem.user_id == current_user.id))
     await db.commit()
     return {"status": "ok", "message": "Архив запарсенных постов очищен"}
 
@@ -2941,7 +2965,7 @@ async def test_video_prompt(req: VideoPromptTestRequest, current_user: User = De
 @app.put("/api/articles/{article_id}/stock")
 async def update_article_stock(article_id: str, req: ArticleStockUpdateRequest, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Обновить остатки товара по размерам."""
-    result = await db.execute(select(ArticleItem).where(ArticleItem.id == article_id))
+    result = await db.execute(select(ArticleItem).where(ArticleItem.id == article_id, ArticleItem.user_id == current_user.id))
     article = result.scalar_one_or_none()
     if not article:
         raise HTTPException(status_code=404, detail="Article not found")
@@ -2965,7 +2989,7 @@ async def get_album_msg_ids(
     try:
         art_obj = None
         if article_code:
-            res_art = await db.execute(select(ArticleItem).where(ArticleItem.article_code == article_code))
+            res_art = await db.execute(select(ArticleItem).where(ArticleItem.article_code == article_code, ArticleItem.user_id == current_user.id))
             art_obj = res_art.scalar_one_or_none()
             if art_obj:
                 channel = channel or art_obj.target_channel or art_obj.source_channel
@@ -2985,12 +3009,14 @@ async def get_album_msg_ids(
         clean_ch = channel.lstrip('@').strip()
         ch_entity = int(clean_ch) if clean_ch.lstrip('-').isdigit() else clean_ch
 
-        if not tg_manager.client:
+        try:
+            client = await user_clients.get_client(current_user)
+        except ValueError:
             return {"msg_ids": [msg_id]}
 
         # Получаем сообщения вокруг msg_id (±10) чтобы найти все фото одного альбома
         neighbor_ids = list(range(max(1, msg_id - 10), msg_id + 11))
-        around_msgs_raw = await tg_manager.client.get_messages(ch_entity, ids=neighbor_ids)
+        around_msgs_raw = await client.get_messages(ch_entity, ids=neighbor_ids)
         around_msgs = [m for m in around_msgs_raw if m is not None]
 
         src_msg = next((m for m in around_msgs if m.id == msg_id), None)
@@ -3024,12 +3050,15 @@ async def fetch_article_media(
     Возвращает список путей к временным файлам.
     """
     try:
-        temp_dir = os.path.join(os.getcwd(), "temp_media", "bot_preview")
-        os.makedirs(temp_dir, exist_ok=True)
+        temp_dir = _user_media_dir(current_user.id)
+        try:
+            client = await user_clients.get_client(current_user)
+        except ValueError as e:
+            raise HTTPException(status_code=401, detail=str(e))
 
         art_obj = None
         if article_code:
-            res_art = await db.execute(select(ArticleItem).where(ArticleItem.article_code == article_code))
+            res_art = await db.execute(select(ArticleItem).where(ArticleItem.article_code == article_code, ArticleItem.user_id == current_user.id))
             art_obj = res_art.scalar_one_or_none()
             if art_obj:
                 channel = channel or art_obj.target_channel or art_obj.source_channel
@@ -3042,9 +3071,9 @@ async def fetch_article_media(
         ch_entity = int(clean_ch) if clean_ch.lstrip('-').isdigit() else clean_ch
 
         # Если msg_id не указан — ищем пост с этим артикулом в Telegram канале
-        if (not msg_id or msg_id == 0) and article_code and tg_manager.client:
+        if (not msg_id or msg_id == 0) and article_code:
             try:
-                search_res = await tg_manager.client.get_messages(ch_entity, search=article_code, limit=5)
+                search_res = await client.get_messages(ch_entity, search=article_code, limit=5)
                 for sm in search_res:
                     if sm:
                         msg_id = sm.id
@@ -3061,7 +3090,7 @@ async def fetch_article_media(
 
         # Получаем сообщения вокруг msg_id (±5) чтобы найти полный альбом
         neighbor_ids = list(range(max(1, msg_id - 5), msg_id + 6))
-        around_msgs_raw = await tg_manager.client.get_messages(ch_entity, ids=neighbor_ids)
+        around_msgs_raw = await client.get_messages(ch_entity, ids=neighbor_ids)
         around_msgs = [m for m in around_msgs_raw if m is not None]
 
         # Находим целевое сообщение
@@ -3092,7 +3121,7 @@ async def fetch_article_media(
         file_paths = []
         for m in grouped_msgs[:1]:
             try:
-                fp = await tg_manager.client.download_media(m, file=temp_dir)
+                fp = await client.download_media(m, file=temp_dir)
                 if fp and os.path.exists(fp):
                     file_paths.append(fp)
             except Exception as dl_err:
@@ -3100,18 +3129,20 @@ async def fetch_article_media(
 
         return {"files": file_paths, "count": len(file_paths)}
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"[fetch_article_media] error: {e}")
         return {"files": [], "detail": str(e)}
 
 
 @app.get("/api/articles/{article_id}/image")
-async def get_article_image(article_id: str, db: AsyncSession = Depends(get_db)):
+async def get_article_image(article_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     """
     Возвращает превью/фотографию товара по ID артикула.
     Кэширует фото на диске в temp_media/article_thumbs/{article_id}.jpg.
     """
-    result = await db.execute(select(ArticleItem).where(ArticleItem.id == article_id))
+    result = await db.execute(select(ArticleItem).where(ArticleItem.id == article_id, ArticleItem.user_id == current_user.id))
     article = result.scalar_one_or_none()
     if not article:
         raise HTTPException(status_code=404, detail="Article not found")
@@ -3124,11 +3155,12 @@ async def get_article_image(article_id: str, db: AsyncSession = Depends(get_db))
         return FileResponse(cached_path, media_type="image/jpeg")
 
     # Если кэша нет, пробуем скачать фото из канала донора
-    if article.source_channel and article.source_msg_id and await tg_manager.is_authorized():
+    if article.source_channel and article.source_msg_id:
         try:
+            client = await user_clients.get_client(current_user)
             clean_ch = clean_channel_identifier(article.source_channel)
             neighbor_ids = list(range(max(1, article.source_msg_id - 5), article.source_msg_id + 6))
-            around_msgs = await tg_manager.client.get_messages(clean_ch, ids=neighbor_ids)
+            around_msgs = await client.get_messages(clean_ch, ids=neighbor_ids)
             valid_msgs = [m for m in around_msgs if m is not None]
 
             src_msg = next((m for m in valid_msgs if m.id == article.source_msg_id), None)
@@ -3139,7 +3171,7 @@ async def get_article_image(article_id: str, db: AsyncSession = Depends(get_db))
                         break
 
             if src_msg and src_msg.media:
-                dl_path = await tg_manager.client.download_media(src_msg, file=cached_path)
+                dl_path = await client.download_media(src_msg, file=cached_path)
                 if dl_path and os.path.exists(dl_path):
                     return FileResponse(dl_path, media_type="image/jpeg")
         except Exception as e:
@@ -3149,20 +3181,20 @@ async def get_article_image(article_id: str, db: AsyncSession = Depends(get_db))
 
 
 @app.get("/api/articles/code/{article_code}/image")
-async def get_article_image_by_code(article_code: str, db: AsyncSession = Depends(get_db)):
+async def get_article_image_by_code(article_code: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Возвращает фотографию товара по артикулу (например ART-0001)."""
     norm_code = article_code.strip().upper().translate(str.maketrans("АВЕКМНОРСТУХ", "ABEKMHOPCTYX"))
-    result = await db.execute(select(ArticleItem).where(ArticleItem.article_code == norm_code))
+    result = await db.execute(select(ArticleItem).where(ArticleItem.article_code == norm_code, ArticleItem.user_id == current_user.id))
     article = result.scalar_one_or_none()
     if not article:
         raise HTTPException(status_code=404, detail="Article not found")
-    return await get_article_image(article.id, db)
+    return await get_article_image(article.id, db, current_user)
 
 
 @app.put("/api/articles/{article_id}/toggle")
 async def toggle_article(article_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Активировать / деактивировать товар."""
-    result = await db.execute(select(ArticleItem).where(ArticleItem.id == article_id))
+    result = await db.execute(select(ArticleItem).where(ArticleItem.id == article_id, ArticleItem.user_id == current_user.id))
     article = result.scalar_one_or_none()
     if not article:
         raise HTTPException(status_code=404, detail="Article not found")
@@ -3174,7 +3206,7 @@ async def toggle_article(article_id: str, db: AsyncSession = Depends(get_db), cu
 @app.delete("/api/articles/{article_id}")
 async def delete_article(article_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Удалить товар."""
-    result = await db.execute(select(ArticleItem).where(ArticleItem.id == article_id))
+    result = await db.execute(select(ArticleItem).where(ArticleItem.id == article_id, ArticleItem.user_id == current_user.id))
     article = result.scalar_one_or_none()
     if not article:
         raise HTTPException(status_code=404, detail="Article not found")
@@ -3190,6 +3222,7 @@ async def setup_order_bot(req: OrderBotConfigRequest, db: AsyncSession = Depends
     """Сохранить/обновить конфигурацию бота заказов.
     Автоматически запрашивает @username бота через Telegram Bot API.
     """
+    _require_order_bot_admin(current_user)
     import httpx as _httpx
 
     # Авто-определяем @username бота через Telegram Bot API
@@ -3207,7 +3240,7 @@ async def setup_order_bot(req: OrderBotConfigRequest, db: AsyncSession = Depends
     except Exception as e:
         logger.warning(f"[OrderBot] Could not resolve bot username: {e}")
 
-    result = await db.execute(select(OrderBotConfig).limit(1))
+    result = await db.execute(select(OrderBotConfig).where(OrderBotConfig.user_id == current_user.id).limit(1))
     existing = result.scalar_one_or_none()
     if existing:
         existing.bot_token = req.bot_token
@@ -3221,6 +3254,7 @@ async def setup_order_bot(req: OrderBotConfigRequest, db: AsyncSession = Depends
         await db.commit()
     else:
         cfg = OrderBotConfig(
+            user_id=current_user.id,
             bot_token=req.bot_token,
             bot_username=resolved_username,
             manager_chat_id=req.manager_chat_id,
@@ -3242,7 +3276,7 @@ async def setup_order_bot(req: OrderBotConfigRequest, db: AsyncSession = Depends
 @app.get("/api/orderbot/config")
 async def get_order_bot_config(db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Получить текущую конфигурацию бота заказов."""
-    result = await db.execute(select(OrderBotConfig).limit(1))
+    result = await db.execute(select(OrderBotConfig).where(OrderBotConfig.user_id == current_user.id).limit(1))
     cfg = result.scalar_one_or_none()
     if not cfg:
         return {"status": "not_configured", "config": None}
@@ -3262,6 +3296,14 @@ async def get_order_bot_config(db: AsyncSession = Depends(get_db), current_user:
 
 ORDER_BOT_PROCESS = None
 
+
+def _require_order_bot_admin(user: User) -> None:
+    """Сейчас на платформе один процесс бота заказов, поэтому управляет им только админ.
+    Бот обслуживает только товары владельца своей конфигурации."""
+    if not user.is_admin:
+        raise HTTPException(status_code=403, detail="Бот заказов пока настраивает только администратор платформы")
+
+
 def start_order_bot_subprocess():
     """Запускает или перезапускает фоновый процесс order_bot_handler.py."""
     global ORDER_BOT_PROCESS
@@ -3277,7 +3319,7 @@ def start_order_bot_subprocess():
         if os.path.exists(db_path):
             conn = sqlite3.connect(db_path)
             c = conn.cursor()
-            c.execute("SELECT bot_token, is_active FROM order_bot_configs LIMIT 1")
+            c.execute("SELECT bot_token, is_active FROM order_bot_configs WHERE is_active = 1 ORDER BY updated_at DESC LIMIT 1")
             row = c.fetchone()
             conn.close()
             if not row or not row[0] or not row[1]:
@@ -3294,7 +3336,8 @@ def start_order_bot_subprocess():
 @app.post("/api/orderbot/start")
 async def start_order_bot(db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Запустить Telegram-бота для приёма заказов."""
-    result = await db.execute(select(OrderBotConfig).limit(1))
+    _require_order_bot_admin(current_user)
+    result = await db.execute(select(OrderBotConfig).where(OrderBotConfig.user_id == current_user.id).limit(1))
     cfg = result.scalar_one_or_none()
     if not cfg or not cfg.bot_token:
         raise HTTPException(status_code=400, detail="Order bot not configured. Call /api/orderbot/setup first.")
@@ -3310,7 +3353,8 @@ async def start_order_bot(db: AsyncSession = Depends(get_db), current_user: User
 async def stop_order_bot(db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Остановить бота заказов."""
     global ORDER_BOT_PROCESS
-    result = await db.execute(select(OrderBotConfig).limit(1))
+    _require_order_bot_admin(current_user)
+    result = await db.execute(select(OrderBotConfig).where(OrderBotConfig.user_id == current_user.id).limit(1))
     cfg = result.scalar_one_or_none()
     if not cfg:
         raise HTTPException(status_code=400, detail="Bot not configured")
@@ -3334,7 +3378,8 @@ async def stop_order_bot(db: AsyncSession = Depends(get_db), current_user: User 
 async def list_orders(db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Получить все заказы."""
     result = await db.execute(
-        select(Order).order_by(Order.created_at.desc()).limit(200)
+        select(Order).join(ArticleItem, Order.article_id == ArticleItem.id)
+        .where(ArticleItem.user_id == current_user.id).order_by(Order.created_at.desc()).limit(200)
     )
     orders = result.scalars().all()
     return {
@@ -3365,7 +3410,10 @@ async def list_orders(db: AsyncSession = Depends(get_db), current_user: User = D
 @app.put("/api/orders/{order_id}/status")
 async def update_order_status(order_id: str, req: OrderStatusUpdateRequest, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Обновить статус заказа."""
-    result = await db.execute(select(Order).where(Order.id == order_id))
+    result = await db.execute(
+        select(Order).join(ArticleItem, Order.article_id == ArticleItem.id)
+        .where(Order.id == order_id, ArticleItem.user_id == current_user.id)
+    )
     order = result.scalar_one_or_none()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
@@ -3391,7 +3439,7 @@ async def get_activity_history(db: AsyncSession = Depends(get_db), current_user:
 
     # 1. Товарные артикулы
     res_articles = await db.execute(
-        select(ArticleItem).order_by(ArticleItem.created_at.desc()).limit(100)
+        select(ArticleItem).where(ArticleItem.user_id == current_user.id).order_by(ArticleItem.created_at.desc()).limit(100)
     )
     articles = res_articles.scalars().all()
     for a in articles:
@@ -3410,7 +3458,8 @@ async def get_activity_history(db: AsyncSession = Depends(get_db), current_user:
 
     # 2. Заказы покупателей
     res_orders = await db.execute(
-        select(Order).order_by(Order.created_at.desc()).limit(50)
+        select(Order).join(ArticleItem, Order.article_id == ArticleItem.id)
+        .where(ArticleItem.user_id == current_user.id).order_by(Order.created_at.desc()).limit(50)
     )
     orders = res_orders.scalars().all()
     for o in orders:
@@ -3429,7 +3478,8 @@ async def get_activity_history(db: AsyncSession = Depends(get_db), current_user:
 
     # 3. Опубликованные посты
     res_posts = await db.execute(
-        select(Post).order_by(Post.created_at.desc()).limit(50)
+        select(Post).join(Project, Post.project_id == Project.id)
+        .where(Project.user_id == current_user.id).order_by(Post.created_at.desc()).limit(50)
     )
     posts = res_posts.scalars().all()
     for p in posts:
@@ -3476,6 +3526,7 @@ async def publish_to_miniapp(req: MiniAppPublishRequest, db: AsyncSession = Depe
     """Публикует переписанный пост/товар напрямую в БД Telegram Mini App."""
     from database.models import MiniAppPost
     new_item = MiniAppPost(
+        user_id=current_user.id,
         title=req.title or (req.text[:40] + "..."),
         text=req.text,
         price=req.price,
@@ -3498,10 +3549,10 @@ async def publish_to_miniapp(req: MiniAppPublishRequest, db: AsyncSession = Depe
     }}
 
 @app.get("/api/miniapp/feed")
-async def get_miniapp_feed(db: AsyncSession = Depends(get_db)):
+async def get_miniapp_feed(db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Возвращает список товаров/постов для ленты Telegram Mini App."""
     from database.models import MiniAppPost
-    result = await db.execute(select(MiniAppPost).order_by(MiniAppPost.published_at.desc()).limit(50))
+    result = await db.execute(select(MiniAppPost).where(MiniAppPost.user_id == current_user.id).order_by(MiniAppPost.published_at.desc()).limit(50))
     posts = result.scalars().all()
     return {
         "status": "ok",
@@ -3528,7 +3579,7 @@ async def get_miniapp_feed(db: AsyncSession = Depends(get_db)):
 async def delete_miniapp_post(post_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Удаляет пост из Mini App."""
     from database.models import MiniAppPost
-    result = await db.execute(select(MiniAppPost).where(MiniAppPost.id == post_id))
+    result = await db.execute(select(MiniAppPost).where(MiniAppPost.id == post_id, MiniAppPost.user_id == current_user.id))
     post = result.scalar_one_or_none()
     if not post:
         raise HTTPException(status_code=404, detail="Post not found")
@@ -3641,7 +3692,7 @@ async def prepare_product_parser_post(req, post, donor, user):
                 source_msg_id=post["id"], article_prefix=req.article_prefix), db, user)
             article_id = result["article_id"]
             text += f"\n\n🏷️ Артикул: {result['article_code']}"
-            bot_config = (await db.execute(select(OrderBotConfig).limit(1))).scalar_one_or_none()
+            bot_config = (await db.execute(select(OrderBotConfig).where(OrderBotConfig.user_id == user.id).limit(1))).scalar_one_or_none()
             if bot_config and bot_config.bot_username:
                 text += f"\n👉 [🛒 Заказать](https://t.me/{bot_config.bot_username.lstrip('@')}?start={result['article_code']})"
     if not text.strip():

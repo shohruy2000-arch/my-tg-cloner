@@ -27,10 +27,6 @@ const apiProxy = {
     changeOrigin: true,
     cookieDomainRewrite: { '*': '' },
   },
-  '/temp_media': {
-    target: 'http://127.0.0.1:8000',
-    changeOrigin: true,
-  },
 };
 
 // https://vitejs.dev/config/

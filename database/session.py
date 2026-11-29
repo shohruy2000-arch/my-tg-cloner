@@ -21,11 +21,13 @@ load_dotenv()
 def _try_encrypt(value: Optional[str]) -> Optional[str]:
     if not value:
         return value
+    # Безопасность: никакого plaintext-фолбэка. Без ENCRYPTION_KEY сессия Telegram
+    # не сохраняется, а вход падает с понятной ошибкой.
     try:
         from core.crypto import encrypt
-        return encrypt(value)
-    except Exception:
-        return value  # fallback: хранить plaintext если ключ не задан
+    except Exception as exc:
+        raise RuntimeError("ENCRYPTION_KEY не задан или неверен: секреты нельзя сохранить в БД") from exc
+    return encrypt(value)
 
 def _try_decrypt(value: Optional[str]) -> Optional[str]:
     if not value:
@@ -75,7 +77,7 @@ async def init_db():
     """Создаёт все таблицы и автоматически добавляет отсутствующие колонки при обновлении."""
     from .models import Base
     from sqlalchemy import text
-    from .migrations import backup_sqlite_before_upgrade, upgrade_auth_orders
+    from .migrations import backup_sqlite_before_upgrade, upgrade_auth_orders, upgrade_ownership
     import asyncio
 
     if engine.url.get_backend_name() == "sqlite":
@@ -84,6 +86,7 @@ async def init_db():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(upgrade_auth_orders)
+        await conn.run_sync(upgrade_ownership)
         is_pg = "postgres" in str(engine.url)
         if is_pg:
             for col, tbl, col_type in [

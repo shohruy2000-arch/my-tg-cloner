@@ -13,6 +13,7 @@ order_bot_handler.py — Telegram-бот для приёма заказов то
 """
 
 import asyncio
+import html
 import logging
 import sys
 import os
@@ -91,7 +92,17 @@ def get_session() -> Session:
 
 def get_bot_config() -> Optional[OrderBotConfig]:
     with get_session() as s:
-        return s.execute(select(OrderBotConfig).limit(1)).scalar_one_or_none()
+        return s.execute(
+            select(OrderBotConfig)
+            .where(OrderBotConfig.is_active == True)  # noqa: E712
+            .order_by(OrderBotConfig.updated_at.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+
+
+def _e(value) -> str:
+    """Экранирует ввод покупателя для parse_mode=HTML (иначе можно подменить разметку и ссылки)."""
+    return html.escape(str(value), quote=False) if value is not None else ""
 
 
 def normalize_article_code(raw: str) -> str:
@@ -107,7 +118,7 @@ def get_article(code: str) -> Optional[ArticleItem]:
     norm = normalize_article_code(code)
     with get_session() as s:
         return s.execute(
-            select(ArticleItem).where(ArticleItem.article_code == norm)
+            select(ArticleItem).where(ArticleItem.article_code == norm, ArticleItem.user_id == OWNER_ID)
         ).scalar_one_or_none()
 
 
@@ -121,6 +132,11 @@ if not cfg or not cfg.bot_token:
 BOT_TOKEN = cfg.bot_token
 MANAGER_CHAT_ID = cfg.manager_chat_id
 ARTICLE_PREFIX = cfg.article_prefix or "ART"
+# Бот показывает и принимает заказы только на товары владельца своей конфигурации.
+OWNER_ID = cfg.user_id
+if not OWNER_ID:
+    logger.error("❌ У конфигурации бота нет владельца (user_id). Сохраните настройки бота заново в дашборде.")
+    sys.exit(1)
 
 logger.info(f"✅ Запуск Order Bot | токен: ...{BOT_TOKEN[-10:]} | менеджер: {MANAGER_CHAT_ID}")
 
@@ -589,7 +605,7 @@ def handle_text(message: types.Message):
         color_kb = get_color_keyboard(art_code)
         bot.send_message(
             chat_id,
-            f"✅ Длина стопы: <b>{text}</b>\n\n"
+            f"✅ Длина стопы: <b>{_e(text)}</b>\n\n"
             f"🎨 <b>Шаг 2 из 4: Выберите или напишите цвет товара:</b>",
             parse_mode="HTML",
             reply_markup=color_kb
@@ -603,7 +619,7 @@ def handle_text(message: types.Message):
         color_kb = get_color_keyboard(art_code)
         bot.send_message(
             chat_id,
-            f"✅ Рост и вес: <b>{text}</b>\n\n"
+            f"✅ Рост и вес: <b>{_e(text)}</b>\n\n"
             f"🎨 <b>Шаг 2 из 4: Выберите или напишите цвет товара:</b>",
             parse_mode="HTML",
             reply_markup=color_kb
@@ -626,7 +642,7 @@ def handle_text(message: types.Message):
             state["step"] = STEP_ENTER_NAME
             bot.send_message(
                 chat_id,
-                f"✅ Цвет: <b>{text}</b>\n\n"
+                f"✅ Цвет: <b>{_e(text)}</b>\n\n"
                 f"📝 <b>Шаг 3 из 4: Введите ваше имя и фамилию:</b>",
                 parse_mode="HTML"
             )
@@ -640,7 +656,7 @@ def handle_text(message: types.Message):
         state["step"] = STEP_ENTER_PHONE
         bot.send_message(
             chat_id,
-            f"Принято, <b>{text}</b>! 👍\n\n"
+            f"Принято, <b>{_e(text)}</b>! 👍\n\n"
             f"📱 <b>Шаг 4 из 4: Введите ваш номер телефона для связи:</b>\n"
             f"<i>(Например: +7 999 123-45-67)</i>",
             parse_mode="HTML"
@@ -679,21 +695,21 @@ def handle_text(message: types.Message):
 
         confirm_text = (
             f"🎉 <b>Спасибо! Ваша заявка успешно принята!</b>\n\n"
-            f"🏷️ Артикул: <code>{article_code}</code>\n"
-            f"📏 Размер: <b>{state.get('size', 'Не указан')}</b>\n"
-            f"🎨 Цвет: <b>{color}</b>\n"
+            f"🏷️ Артикул: <code>{_e(article_code)}</code>\n"
+            f"📏 Размер: <b>{_e(state.get('size', 'Не указан'))}</b>\n"
+            f"🎨 Цвет: <b>{_e(color)}</b>\n"
         )
         if foot_size:
-            confirm_text += f"👣 Длина стопы: <b>{foot_size}</b>\n"
+            confirm_text += f"👣 Длина стопы: <b>{_e(foot_size)}</b>\n"
         if height_weight:
-            confirm_text += f"⚖️ Рост / вес: <b>{height_weight}</b>\n"
+            confirm_text += f"⚖️ Рост / вес: <b>{_e(height_weight)}</b>\n"
 
         confirm_text += (
-            f"👤 Получатель: <b>{state.get('name')}</b>\n"
-            f"📱 Телефон: <b>{text}</b>\n"
+            f"👤 Получатель: <b>{_e(state.get('name'))}</b>\n"
+            f"📱 Телефон: <b>{_e(text)}</b>\n"
         )
         if state.get("price"):
-            confirm_text += f"💰 Цена: <b>{state.get('price')}</b>\n"
+            confirm_text += f"💰 Цена: <b>{_e(state.get('price'))}</b>\n"
 
         confirm_text += (
             f"\n✅ <b>Ожидайте обратной связи от нашего менеджера, мы свяжемся с вами в течение 10 минут!</b>\n"
@@ -755,7 +771,7 @@ def _save_order(
     """Сохраняет заказ в БД и генерирует текст для поставщика."""
     with Session(engine) as s:
         art = s.execute(
-            select(ArticleItem).where(ArticleItem.article_code == article_code)
+            select(ArticleItem).where(ArticleItem.article_code == article_code, ArticleItem.user_id == OWNER_ID)
         ).scalar_one_or_none()
 
         supplier_msg = generate_supplier_text(art, selected_size, selected_color, foot_size_cm, height_weight)
@@ -804,29 +820,29 @@ def _notify_manager(
         msg_lines = [
             "🚨 <b>НОВЫЙ ЗАКАЗ ИЗ БОТА!</b>",
             "",
-            f"🏷️ <b>Артикул:</b> <code>{article_code}</code>",
-            f"👤 <b>Клиент:</b> {customer_name or 'Не указано'}",
-            f"📱 <b>Телефон:</b> <code>{customer_phone}</code>",
+            f"🏷️ <b>Артикул:</b> <code>{_e(article_code)}</code>",
+            f"👤 <b>Клиент:</b> {_e(customer_name or 'Не указано')}",
+            f"📱 <b>Телефон:</b> <code>{_e(customer_phone)}</code>",
         ]
         if customer_username:
-            msg_lines.append(f"💬 <b>Telegram:</b> @{customer_username}")
+            msg_lines.append(f"💬 <b>Telegram:</b> @{_e(customer_username)}")
         if size:
-            msg_lines.append(f"📏 <b>Размер:</b> <b>{size}</b>")
+            msg_lines.append(f"📏 <b>Размер:</b> <b>{_e(size)}</b>")
         if color:
-            msg_lines.append(f"🎨 <b>Цвет:</b> <b>{color}</b>")
+            msg_lines.append(f"🎨 <b>Цвет:</b> <b>{_e(color)}</b>")
         if foot_size_cm:
-            msg_lines.append(f"👣 <b>Стопа:</b> {foot_size_cm}")
+            msg_lines.append(f"👣 <b>Стопа:</b> {_e(foot_size_cm)}")
         if height_weight:
-            msg_lines.append(f"⚖️ <b>Рост/вес:</b> {height_weight}")
+            msg_lines.append(f"⚖️ <b>Рост/вес:</b> {_e(height_weight)}")
         if price:
-            msg_lines.append(f"💰 <b>Сумма:</b> {price}")
+            msg_lines.append(f"💰 <b>Сумма:</b> {_e(price)}")
 
         msg_lines.append(f"\n📋 <b>Номер заказа:</b> #{order_id[-6:].upper()}")
 
         if supplier_message:
             msg_lines.append("\n━━━━━━━━━━━━━━━━━━━━")
             msg_lines.append("🤖 <b>Текст для поставщика (нажмите чтобы скопировать):</b>")
-            msg_lines.append(f"<code>{supplier_message}</code>")
+            msg_lines.append(f"<code>{_e(supplier_message)}</code>")
 
         bot.send_message(
             MANAGER_CHAT_ID,

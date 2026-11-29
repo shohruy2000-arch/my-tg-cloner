@@ -9,6 +9,10 @@ from sqlalchemy import inspect, text
 from core.pin_auth import hash_pin
 
 
+# Таблицы, которые раньше были общими для всех пользователей (этап 1: владелец у каждой записи).
+OWNED_TABLES = ("article_items", "order_bot_configs", "parsed_posts", "miniapp_posts")
+
+
 def backup_sqlite_before_upgrade(database: str | None) -> Path | None:
     if not database or database == ":memory:":
         return None
@@ -19,7 +23,7 @@ def backup_sqlite_before_upgrade(database: str | None) -> Path | None:
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         needs_upgrade = any(
             table in tables and column not in {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
-            for table, column in (("users", "pin_hash"), ("orders", "status"))
+            for table, column in (("users", "pin_hash"), ("orders", "status"), *((t, "user_id") for t in OWNED_TABLES))
         )
         if not needs_upgrade:
             return None
@@ -51,3 +55,27 @@ def upgrade_auth_orders(connection):
                 text("UPDATE users SET pin_hash = :pin_hash, pin_code = NULL WHERE id = :id"),
                 {"id": user_id, "pin_hash": migrated},
             )
+
+
+def upgrade_ownership(connection):
+    """Добавляет user_id в бывшие общие таблицы и отдаёт старые записи единственному админу.
+
+    Если админов не ровно один, старые записи остаются без владельца (NULL) —
+    их не видит никто, пока админ не назначит владельца вручную. Это безопаснее,
+    чем угадывать.
+    """
+    inspector = inspect(connection)
+    tables = set(inspector.get_table_names())
+    for table in OWNED_TABLES:
+        if table not in tables:
+            continue
+        columns = {column["name"] for column in inspector.get_columns(table)}
+        if "user_id" not in columns:
+            connection.execute(text(f"ALTER TABLE {table} ADD COLUMN user_id VARCHAR(36) REFERENCES users(id) ON DELETE CASCADE"))
+            connection.execute(text(f"CREATE INDEX IF NOT EXISTS ix_{table}_user_id ON {table} (user_id)"))
+    admins = connection.execute(text("SELECT id FROM users WHERE is_admin = :yes"), {"yes": True}).all()
+    if len(admins) != 1:
+        return
+    for table in OWNED_TABLES:
+        if table in tables:
+            connection.execute(text(f"UPDATE {table} SET user_id = :owner WHERE user_id IS NULL"), {"owner": admins[0][0]})

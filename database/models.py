@@ -245,6 +245,7 @@ class MiniAppPost(Base):
     __tablename__ = "miniapp_posts"
 
     id = Column(String(36), primary_key=True, default=_uuid)
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)  # владелец
     project_id = Column(String(36), nullable=True)
     title = Column(String(255), nullable=True)
     text = Column(Text, nullable=False)
@@ -266,6 +267,7 @@ class ArticleItem(Base):
     __tablename__ = "article_items"
 
     id = Column(String(36), primary_key=True, default=_uuid)
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)  # владелец
     article_code = Column(String(50), unique=True, nullable=False)   # ART-0001, SHOE-0042 и т.д.
     title = Column(String(255), nullable=False)
     description = Column(Text, nullable=True)                        # AI-переписанный текст
@@ -300,6 +302,7 @@ class OrderBotConfig(Base):
     __tablename__ = "order_bot_configs"
 
     id = Column(String(36), primary_key=True, default=_uuid)
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)  # владелец
     bot_token = Column(Text, nullable=False)                         # Токен бота от @BotFather
     bot_username = Column(String(255), nullable=True)               # @username бота
     manager_chat_id = Column(String(100), nullable=True)            # chat_id куда слать уведомления
@@ -346,6 +349,7 @@ class ParsedPostItem(Base):
     __tablename__ = "parsed_posts"
 
     id = Column(String(36), primary_key=True, default=_uuid)
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)  # владелец
     title = Column(String(255), nullable=True)
     original_text = Column(Text, nullable=True)
     processed_text = Column(Text, nullable=True)
