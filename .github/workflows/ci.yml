@@ -1,0 +1,81 @@
+# Офлайн-тесты и сборка на каждый push и pull request.
+# Ни Telegram, ни платные AI API не вызываются: тесты работают на временной SQLite.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Run offline tests
+        run: |
+          # Одноразовый ключ только для тестов; настоящий ENCRYPTION_KEY в CI не нужен.
+          export ENCRYPTION_KEY="$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
+          export JWT_SECRET_KEY="ci-offline-key-not-for-production"
+          # Каждый модуль — отдельный процесс: модуль задаёт свою временную БД на импорте,
+          # а движок SQLAlchemy создаётся один раз на процесс.
+          for module in test_auth_orders test_product_images test_product_parser test_watermark_cleaner \
+                        test_security_stage0 test_security_stage1 test_security_stage2 test_schema_migrations; do
+            echo "::group::$module"
+            python -m unittest -v "$module"
+            echo "::endgroup::"
+          done
+
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+      - name: Typecheck and build
+        run: npm run build
+
+  dependency-audit:
+    # Известные уязвимости в зависимостях. Блокирует только high/critical в npm;
+    # pip-audit пока информационный — включить блокировку после первого разбора отчёта.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: npm audit
+        run: npm audit --omit=dev --audit-level=high
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: pip-audit
+        continue-on-error: true
+        run: |
+          pip install pip-audit
+          pip-audit -r requirements.txt

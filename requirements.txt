@@ -1,45 +1,50 @@
 # ==============================================
 # MyBotAi11 — Python зависимости
 # Установка: pip install -r requirements.txt
+# Версии закреплены (проверены в .venv 29.11.2026). Обновлять осознанно, прогоняя тесты.
 # ==============================================
 
 # Web framework
-fastapi
-uvicorn[standard]
+fastapi==0.141.1
+uvicorn[standard]==0.52.1
 
 # Telegram User API
-telethon
+telethon==1.44.0
 
 # Telegram Bot API (for order_bot_handler.py)
-pyTelegramBotAPI
-httpx
+pyTelegramBotAPI==4.36.1
+httpx==0.28.1
 
 # AI — Gemini (серверная сторона)
-google-generativeai
+google-generativeai==0.8.6
 
 # Database
-sqlalchemy[asyncio]
-aiosqlite            # SQLite async driver (dev/default)
-asyncpg              # PostgreSQL async driver (prod, сервер)
-psycopg2-binary      # PostgreSQL sync driver (order_bot_handler.py)
+sqlalchemy[asyncio]==2.0.51
+aiosqlite==0.22.1 # SQLite async driver (dev/default)
+asyncpg==0.31.0 # PostgreSQL async driver (prod, сервер)
+psycopg2-binary==2.9.12 # PostgreSQL sync driver (order_bot_handler.py)
 
 # Utilities
-python-multipart
-python-dotenv
-requests
-Pillow
-opencv-python-headless
-tenacity
-edge-tts
-gradio_client
+python-multipart==0.0.32
+python-dotenv==1.2.2
+requests==2.34.2
+Pillow==12.3.0
+opencv-python-headless==5.0.0.93
+tenacity==9.1.4
+edge-tts==7.2.8
+gradio_client==2.6.1
 
 # Security
-cryptography              # Fernet шифрование tg_api_hash, session strings
-python-jose[cryptography] # JWT токены для httpOnly cookie сессий
+cryptography==50.0.0 # Fernet шифрование tg_api_hash, session strings
+python-jose[cryptography]==3.5.0 # JWT токены для httpOnly cookie сессий
+
+# Транзитивные, используемые напрямую в коде
+numpy==2.5.1
+pydantic==2.13.4
 
 # Deduplication
-simhash
-ImageHash
+simhash==2.1.2
+ImageHash==4.3.2
 
 # Optional (для prod с PostgreSQL + векторным поиском):
 # pgvector
