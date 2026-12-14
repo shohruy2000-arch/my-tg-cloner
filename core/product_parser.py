@@ -1,5 +1,7 @@
 """Owner-scoped background photo parser. No paid retries or restart resumption."""
 import asyncio
+import os
+import shutil
 import time
 import uuid
 from datetime import datetime, timezone
@@ -7,10 +9,12 @@ from typing import Literal
 
 import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from pydantic import BaseModel, Field
+from pydantic import Field
 from sqlalchemy import select
 
 from core.auth import get_current_user
+from core.product_pricing import PriceSettings, prices
+from core.store_cards import category
 from core import product_images as images
 from core.task_manager import task_managers
 from database.models import ProductParserProfile, ProductParserJob, User, ParsedPostItem
@@ -27,7 +31,7 @@ def configure(fetch, prepare, clean):
     fetch_posts, prepare_post, clean_channel = fetch, prepare, clean
 
 
-class ParserStart(BaseModel):
+class ParserStart(PriceSettings):
     request_id: uuid.UUID
     module: Literal["parser", "store"] = "parser"
     donors: list[str] = Field(min_length=1, max_length=10)
@@ -41,12 +45,6 @@ class ParserStart(BaseModel):
     article_prefix: str = Field(default="ART", min_length=1, max_length=20)
     filter_ads: bool = False
     live_monitoring: bool = False
-    price_mode: Literal["single", "opt_retail", "three_tier"] = "single"
-    single_markup: float = Field(default=30, ge=0, le=1000)
-    wholesale_markup: float = Field(default=10, ge=0, le=1000)
-    drop_markup: float = Field(default=20, ge=0, le=1000)
-    retail_markup: float = Field(default=30, ge=0, le=1000)
-    currency: str = Field(default="₽", max_length=10)
 
 
 def profile_public(row):
@@ -340,6 +338,10 @@ async def run(job_id, user_id, req, payload, models):
             await update(job_id, current=index + 1, message=f"Товар {index + 1}/{total}: загрузка фото", generated_files=[])
             if req.filter_ads and any(word in post["text"].lower() for word in ("реклама", "подпишись")):
                 continue
+            if req.module == "store" and not prices(post["text"], req):
+                logs.insert(0, {"text": f"Товар {post['id']}: цена отсутствует или неоднозначна", "status": "skipped"})
+                await update(job_id, logs=logs[:50])
+                continue
             data = await collect_album(client, donor, post)
             # Durable per-owner/donor/message/target history prevents repeat publication/spending.
             async with async_session() as db:
@@ -389,12 +391,11 @@ async def run(job_id, user_id, req, payload, models):
                 break
             if req.module == "store" and req.sync_to_miniapp:
                 from database.models import MiniAppPost
-                from core.product_pricing import prices
                 calculated = prices(post["text"], req)
                 async with async_session() as db:
                     db.add(MiniAppPost(title=text.splitlines()[0][:120], text=text,
                                        price=f"{calculated['retail']} {req.currency}" if calculated else None,
-                                       source_channel=donor, target_channel=targets[0], category="Store", media_urls=[]))
+                                       source_channel=donor, target_channel=targets[0], category=category(post["text"]) or "Store", media_urls=[]))
                     await db.commit()
             logs.insert(0, {"text": f"Товар {post['id']}: {len(paths)} фото", "status": "success"})
             await update(job_id, logs=logs[:50])

@@ -75,6 +75,8 @@ export interface TelegramMessage {
 // API методы
 // ------------------------------------------------------------------
 export const apiService = {
+  storePreview: (body: string, signal?: AbortSignal) =>
+    apiFetch<{ text?: string; base?: number; prices?: { retail: number; drop?: number; wholesale?: number }; error?: string }>('/api/store/preview', { method: 'POST', body, signal }),
 
   productImageStatus: () => apiFetch<{ model: string; provider: 'openai' | 'zapro'; ready: boolean; remaining: number }>('/api/product-images/status'),
   imageProviderSettings: () => apiFetch<ImageProviderSettings>('/api/product-images/settings'),

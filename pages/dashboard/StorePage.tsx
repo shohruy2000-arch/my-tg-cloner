@@ -1,3 +1,4 @@
+import { StoreCardBuilder, loadCard, validCard } from '../../components/StoreCardBuilder';
 import React, { useState, useEffect, useRef } from 'react';
 import { AppConfig, VideoProvider } from '../../types';
 import { Plus, Trash2, DollarSign, Play, Square, Loader2, Lock, Sparkles, Layers, Radio, Clock, Smartphone, ExternalLink } from 'lucide-react';
@@ -45,6 +46,7 @@ export const StorePage: React.FC<StorePageProps> = ({ config }) => {
   const [wholesalePct, setWholesalePct] = useState(savedCfg.wholesalePct !== undefined ? savedCfg.wholesalePct : 10);
   const [dropPct, setDropPct] = useState(savedCfg.dropPct !== undefined ? savedCfg.dropPct : 20);
   const [retailPct, setRetailPct] = useState(savedCfg.retailPct !== undefined ? savedCfg.retailPct : 30);
+  const [card, setCard] = useState(loadCard);
   const [currency] = useState(config.pricing.currencySymbol || '₽');
 
   // Batch & Interval settings
@@ -190,7 +192,10 @@ export const StorePage: React.FC<StorePageProps> = ({ config }) => {
     return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
   };
 
+  const pricing = { price_mode: priceMode, single_markup: singleMarkupPct, wholesale_markup: wholesalePct,
+    drop_markup: dropPct, retail_markup: retailPct, currency };
   const handleStartStore = async () => {
+    if (!validCard(card)) { alert('Проверьте пороги розничной наценки'); return; }
     if (!isAuth && !config.isSimulationMode) {
       alert('Подключите Telegram аккаунт!');
       navigate('/login');
@@ -210,7 +215,7 @@ export const StorePage: React.FC<StorePageProps> = ({ config }) => {
     if (enableProductModel) {
       setStartingProductModel(true);
       try {
-        await apiService.startProductParser({request_id: crypto.randomUUID(), module: 'store', donors: donors.map(cleanChannel), targets: targetChannels.map(cleanChannel), limit: copyCount, interval_seconds: Math.round(intervalMinutes * 60), prompt: promptRules, create_articles: createArticles, sync_to_miniapp: syncToMiniApp, article_prefix: articlePrefix, filter_ads: filterAds, price_mode: priceMode, single_markup: singleMarkupPct, wholesale_markup: wholesalePct, drop_markup: dropPct, retail_markup: retailPct, currency, live_monitoring: enableLiveMonitoringAfterBatch});
+        await apiService.startProductParser({request_id: crypto.randomUUID(), module: 'store', donors: donors.map(cleanChannel), targets: targetChannels.map(cleanChannel), limit: copyCount, interval_seconds: Math.round(intervalMinutes * 60), prompt: promptRules, create_articles: createArticles, sync_to_miniapp: syncToMiniApp, article_prefix: articlePrefix, filter_ads: filterAds, ...pricing, card, live_monitoring: enableLiveMonitoringAfterBatch});
         taskExecutionService.followServerTask('store', donors.map(cleanChannel), targetChannels.map(cleanChannel), copyCount);
       } catch (exc) { alert(exc instanceof Error ? exc.message : 'Не удалось запустить фоновый парсинг.'); }
       finally { setStartingProductModel(false); }
@@ -236,12 +241,7 @@ export const StorePage: React.FC<StorePageProps> = ({ config }) => {
         sync_to_miniapp: syncToMiniApp,
         article_prefix: articlePrefix || 'ART',
         live_monitoring: enableLiveMonitoringAfterBatch,
-        price_mode: priceMode,
-        single_markup: singleMarkupPct,
-        wholesale_markup: wholesalePct,
-        drop_markup: dropPct,
-        retail_markup: retailPct,
-        currency,
+        ...pricing, card,
         vton_enabled: enableVton,
         brand_badge_text: brandBadgeText || undefined,
         watermark_position: watermarkPosition || 'auto',
@@ -778,14 +778,6 @@ export const StorePage: React.FC<StorePageProps> = ({ config }) => {
                   </div>
                 </div>
 
-                {/* Live Preview Calculation */}
-                <div style={{ background: 'rgba(244,166,35,0.08)', border: '1px solid rgba(244,166,35,0.25)', borderRadius: 12, padding: 12, fontSize: 12 }}>
-                  <div style={{ color: '#f4a623', fontWeight: 700, marginBottom: 4 }}>💡 Наглядный пример расчета:</div>
-                  <div style={{ color: 'rgba(255,255,255,0.8)', lineHeight: 1.5 }}>
-                    Цена в канале-доноре: <b>2 400 ₽</b><br/>
-                    Итоговая цена в вашем посте: <b style={{ color: '#10b981', fontSize: 14 }}>{Math.round(2400 * (1 + singleMarkupPct / 100))} ₽</b> (наценка +{singleMarkupPct}%)
-                  </div>
-                </div>
               </div>
             )}
 
@@ -824,14 +816,6 @@ export const StorePage: React.FC<StorePageProps> = ({ config }) => {
                   />
                 </div>
 
-                {/* Live Preview */}
-                <div style={{ background: 'rgba(244,166,35,0.08)', border: '1px solid rgba(244,166,35,0.25)', borderRadius: 12, padding: 12, fontSize: 12 }}>
-                  <div style={{ color: '#f4a623', fontWeight: 700, marginBottom: 4 }}>💡 Наглядный пример:</div>
-                  <div style={{ color: 'rgba(255,255,255,0.8)', lineHeight: 1.5 }}>
-                    📦 Оптом (от 2 200 ₽): <b>{Math.round(2200 * (1 + wholesalePct / 100))} ₽</b> (+{wholesalePct}%)<br/>
-                    🏷️ В розницу (от 2 400 ₽): <b style={{ color: '#10b981' }}>{Math.round(2400 * (1 + retailPct / 100))} ₽</b> (+{retailPct}%)
-                  </div>
-                </div>
               </div>
             )}
 
@@ -886,18 +870,11 @@ export const StorePage: React.FC<StorePageProps> = ({ config }) => {
                   />
                 </div>
 
-                {/* Live Preview */}
-                <div style={{ background: 'rgba(244,166,35,0.08)', border: '1px solid rgba(244,166,35,0.25)', borderRadius: 12, padding: 12, fontSize: 12 }}>
-                  <div style={{ color: '#f4a623', fontWeight: 700, marginBottom: 4 }}>💡 Наглядный расчет от исходной цены донора 1 500 ₽:</div>
-                  <div style={{ color: 'rgba(255,255,255,0.8)', lineHeight: 1.6 }}>
-                    📦 Опт (+{wholesalePct}%): <b style={{ color: '#f4a623' }}>{Math.round(1500 * (1 + wholesalePct / 100))} ₽</b><br/>
-                    🤝 Дроп (+{dropPct}%): <b style={{ color: '#3b82f6' }}>{Math.round(1500 * (1 + dropPct / 100))} ₽</b><br/>
-                    🏷️ Розница (+{retailPct}%): <b style={{ color: '#10b981' }}>{Math.round(1500 * (1 + retailPct / 100))} ₽</b>
-                  </div>
-                </div>
               </div>
             )}
           </div>
+
+          <StoreCardBuilder card={card} change={setCard} pricing={pricing} />
 
           {/* Copy Count & Interval */}
           <div style={{ background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(255,255,255,0.08)', borderRadius: 20, padding: 24 }}>
@@ -952,7 +929,7 @@ export const StorePage: React.FC<StorePageProps> = ({ config }) => {
                   onChange={e => setEnableLiveMonitoringAfterBatch(e.target.checked)}
                   style={{ width: 18, height: 18, accentColor: '#f4a623' }}
                 />
-                <span>🔴 После публикации {copyCount} постов переключиться в режим ЖИВОГО МОНИТОРИНГА НОВЫХ ПОСТОВ</span>
+                <span>После импорта ({copyCount} с каждого канала) следить за новыми товарами до остановки или перезапуска сервера</span>
               </label>
             </div>
           </div>
@@ -1341,7 +1318,7 @@ export const StorePage: React.FC<StorePageProps> = ({ config }) => {
                   display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8
                 }}
               >
-                <Play size={18} /> Запустить на {targetChannels.length} {targetChannels.length === 1 ? 'канал' : 'канала'} ({copyCount} постов {enableProductModel ? '+ GPT Image 2 в фоне' : enableLiveMonitoringAfterBatch ? '+ Мониторинг' : ''})
+                <Play size={18} /> Запустить на {targetChannels.length} {targetChannels.length === 1 ? 'канал' : 'канала'} ({copyCount} с каждого донора {enableProductModel ? '+ GPT Image 2 в фоне' : enableLiveMonitoringAfterBatch ? '+ Мониторинг' : ''})
               </button>
             )}
           </div>
@@ -1404,6 +1381,9 @@ export const StorePage: React.FC<StorePageProps> = ({ config }) => {
                       {log.processed}
                     </div>
                   )}
+                  {(log.status === 'skipped' || log.status === 'error') && (
+                    <div style={{ color: '#f4a623', fontSize: 12 }}>{log.detail || log.text}</div>
+                  )}
                   {log.status === 'skipped_ad' && (
                     <div style={{ color: '#f4a623', fontSize: 12 }}>⚠️ Пропущен (содержит рекламу)</div>
                   )}
@@ -1412,10 +1392,10 @@ export const StorePage: React.FC<StorePageProps> = ({ config }) => {
                   )}
 
                   {/* Ссылка на пост в доноре */}
-                  {log.id && donors[0] && (
+                  {log.id && (log.donor || donors[0]) && (
                     <div style={{ marginTop: 8, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                       <a
-                        href={`https://t.me/${donors[0].replace('@', '')}/${log.id}`}
+                        href={`https://t.me/${(log.donor || donors[0]).replace('@', '')}/${log.id}`}
                         target="_blank"
                         rel="noopener noreferrer"
                         style={{
@@ -1424,7 +1404,7 @@ export const StorePage: React.FC<StorePageProps> = ({ config }) => {
                           textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: 4
                         }}
                       >
-                        <ExternalLink size={11} /> Пост в канале-доноре ({donors[0]})
+                        <ExternalLink size={11} /> Пост в канале-доноре ({(log.donor || donors[0])})
                       </a>
                     </div>
                   )}

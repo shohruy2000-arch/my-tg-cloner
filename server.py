@@ -41,7 +41,9 @@ from fastapi import FastAPI, HTTPException, Depends, Response, Cookie, Request, 
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, ValidationError
+from core.product_pricing import PriceSettings, prices as calc_prices, base_price
+from core.store_cards import INSTRUCTION, category as card_category, description, render as render_card
 from sqlalchemy import select, and_, func, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -612,11 +614,6 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
     live_monitoring = bool(payload.get("live_monitoring", False))
 
     # Ценообразование для магазина
-    price_mode = payload.get("price_mode", "single")
-    single_markup = float(payload.get("single_markup", 30))
-    wholesale_markup = float(payload.get("wholesale_markup", 10))
-    drop_markup = float(payload.get("drop_markup", 20))
-    retail_markup = float(payload.get("retail_markup", 30))
     currency = payload.get("currency", "₽")
 
     # Медиа / AI HD Upscale & Очистка / Видео
@@ -653,23 +650,14 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
             "status_message": f"Загрузка {limit} постов из канала {donor_clean}...",
         })
 
-        # 1. Скачиваем историю постов донора
-        messages = await batch_fetch(FetchRequest(channel=donor_clean, limit=limit), user, None)
-        if manager.get_state()["should_stop"]:
-            return
-
-        if not messages:
-            manager.update_state({
-                "is_running": False,
-                "status_message": f"Канал {donor_clean} пуст или не удалось прочитать посты."
-            })
-            return
-
+        # Keep each post paired with its own donor for media, dedup and orders.
+        sources = list(dict.fromkeys(donors)) if module == "store" else [donor_clean]
+        messages = []
+        for source in sources:
+            batch = await batch_fetch(FetchRequest(channel=source, limit=limit), user, None)
+            messages.extend((source, post) for post in batch)
         total_msgs = len(messages)
-        manager.update_state({
-            "total": total_msgs,
-            "status_message": f"Найдено {total_msgs} постов. Публикация в {', '.join(targets)}..."
-        })
+        manager.update_state({"total": total_msgs})
 
         # Получаем username бота заказов
         bot_username = ""
@@ -684,23 +672,39 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
 
         # 2. Последовательный цикл по каждому посту (выполняется на сервере!)
         from core.donor_sanitizer import sanitize_donor_text
-        from core.product_pricing import prices as calc_prices
+        p_req = PriceSettings.model_validate(payload) if module == "store" else None
+        store_live = module == "store" and live_monitoring
+        skipped_prices = 0
 
-        class _PriceReq:
-            pass
+        async def message_stream():
+            nonlocal total_msgs
+            for item in messages:
+                yield item
+            if not store_live:
+                return
+            # Reuse the store worker, including card settings, instead of creating
+            # a generic project that drops all markups after the first batch.
+            from core.store_stream import follow
+            client = await user_clients.get_client(user)
+            async def fetch_latest(channel, cursor):
+                latest = await client.get_messages(channel, limit=1)
+                if not latest or latest[0].id <= cursor:
+                    return []
+                # Do not publish a partial album while its photos are arriving.
+                if latest[0].date and _time.time() - latest[0].date.timestamp() < 10:
+                    return []
+                return await batch_fetch(FetchRequest(channel=channel, limit=20), user, None)
+            async for item in follow(sources, messages, fetch_latest, manager, max(60, interval_seconds)):
+                total_msgs += 1
+                manager.update_state({"total": total_msgs})
+                yield item
 
-        p_req = _PriceReq()
-        p_req.price_mode = price_mode
-        p_req.single_markup = single_markup
-        p_req.wholesale_markup = wholesale_markup
-        p_req.drop_markup = drop_markup
-        p_req.retail_markup = retail_markup
-        p_req.currency = currency
-
-        for i, msg in enumerate(messages):
+        i = -1
+        async for donor_clean, msg in message_stream():
             if manager.get_state()["should_stop"]:
                 break
-
+            i += 1
+            manager.update_state({"donor": donor_clean})
             raw_text = msg.get("text") or ""
             msg_id = msg.get("id")
             item_label = "Товар" if module == "store" else "Пост"
@@ -711,7 +715,7 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
                     f"{item_label} #{i + 1}",
                     raw_text,
                     "skipped_ad",
-                    {"id": msg_id, "detail": "Пропущен (реклама)"}
+                    {"id": msg_id, "donor": donor_clean, "detail": "Пропущен (реклама)"}
                 )
                 continue
 
@@ -727,6 +731,13 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
             # Расчёт цен для интернет-магазина
             calculated = calc_prices(raw_text, p_req) if module == "store" else {}
             clean_input = sanitize_donor_text(raw_text, allowed_bot=bot_username)
+            if p_req:
+                if not calculated:
+                    skipped_prices += 1
+                    manager.add_log(f"Товар #{i + 1}", raw_text, "skipped",
+                                    {"id": msg_id, "donor": donor_clean, "detail": "Цена отсутствует или неоднозначна"})
+                    continue
+                clean_input = description(clean_input, p_req.card)
             processed_text = clean_input
 
             # Формируем промпт для AI рерайта
@@ -738,16 +749,7 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
             )
 
             if module == "store":
-                if calculated:
-                    if price_mode == "single":
-                        price_instr = f"Удали все старые цены поставщика и напиши ТОЛЬКО одну цену:\n💰 Цена: {calculated.get('retail')} {currency}"
-                    elif price_mode == "opt_retail":
-                        price_instr = f"Замени старые цены на наш прайс:\n📦 Опт: {calculated.get('wholesale')} {currency}\n🏷️ Розница: {calculated.get('retail')} {currency}"
-                    else:
-                        price_instr = f"Замени старые цены на наш прайс:\n📦 Опт: {calculated.get('wholesale')} {currency}\n🤝 Дроп: {calculated.get('drop')} {currency}\n🏷️ Розница: {calculated.get('retail')} {currency}"
-                else:
-                    price_instr = "Сохрани характеристики товара (размеры, цвета, ткань)."
-
+                price_instr = INSTRUCTION
                 base_p = custom_prompt or "Создай привлекательный продающий пост для нашего Telegram-магазина. Сделай текст структурированным, добавь эмодзи."
                 full_prompt = f"{base_p}\n\n{anti_donor_rules}\n\n{price_instr}"
             else:
@@ -771,18 +773,8 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
                 logger.warning(f"[AutonomousWorker] AI rewrite fallback for post {msg_id}: {ai_err}")
                 processed_text = clean_input
 
-            # Гарантируем наличие рассчитанных цен в тексте магазина
-            if module == "store" and calculated and currency not in processed_text:
-                if price_mode == "single":
-                    processed_text += f"\n\n💰 Цена: {calculated.get('retail')} {currency}"
-                elif price_mode == "opt_retail":
-                    processed_text += f"\n\n📦 Опт: {calculated.get('wholesale')} {currency}\n🏷️ Розница: {calculated.get('retail')} {currency}"
-                else:
-                    processed_text += (
-                        f"\n\n📦 Опт: {calculated.get('wholesale')} {currency}"
-                        f"\n🤝 Дроп: {calculated.get('drop')} {currency}"
-                        f"\n🏷️ Розница: {calculated.get('retail')} {currency}"
-                    )
+            if p_req:
+                processed_text = render_card(processed_text, raw_text, p_req, calculated)
 
             if manager.get_state()["should_stop"]:
                 break
@@ -803,7 +795,7 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
                                 currency=currency,
                                 source_channel=donor_clean,
                                 target_channel=targets[0],
-                                category="Товар",
+                                category=card_category(raw_text) or "Товар",
                                 article_prefix=article_prefix or "ART",
                                 source_msg_id=msg_id,
                             ),
@@ -872,8 +864,13 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
                     f"{item_label} #{i + 1}",
                     raw_text,
                     "skipped_duplicate",
-                    {"id": msg_id, "detail": skip_detail}
+                    {"id": msg_id, "donor": donor_clean, "detail": skip_detail}
                 )
+                continue
+
+            if not publish_success:
+                manager.add_log(item_label, raw_text, "error", {"id": msg_id, "donor": donor_clean,
+                                "detail": "Не удалось опубликовать товар"})
                 continue
 
             # Синхронизация с Mini App
@@ -887,7 +884,7 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
                             price=f"{calculated['retail']} {currency}" if calculated.get("retail") else None,
                             source_channel=donor_clean,
                             target_channel=targets[0],
-                            category="Store",
+                            category=card_category(raw_text) or "Store",
                             media_urls=[]
                         ))
                         await db.commit()
@@ -907,7 +904,7 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
                 raw_text,
                 "published",
                 {
-                    "id": msg_id,
+                    "id": msg_id, "donor": donor_clean,
                     "original": raw_text,
                     "processed": processed_text,
                     "prices": prices_log,
@@ -916,7 +913,7 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
             )
 
             # Обратный отсчёт паузы между постами на сервере
-            if interval_seconds > 0 and i < total_msgs - 1:
+            if interval_seconds > 0 and (i < total_msgs - 1 or store_live):
                 for sec in range(interval_seconds, 0, -1):
                     if manager.get_state()["should_stop"]:
                         break
@@ -933,7 +930,7 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
                 break
 
         # 3. Переход в живой мониторинг или завершение
-        if not manager.get_state()["should_stop"] and live_monitoring:
+        if not manager.get_state()["should_stop"] and live_monitoring and not store_live:
             try:
                 async with async_session() as db:
                     proj_req = ProjectCreateRequest(
@@ -963,7 +960,7 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
                 "is_running": False,
                 "is_live_monitoring": False,
                 "countdown_sec": 0,
-                "status_message": f"🎉 Все {total_msgs} постов успешно выложены в {', '.join(targets)}!"
+                "status_message": f"Обработано {total_msgs}. Пропущено по цене: {skipped_prices}. Каналы: {', '.join(targets)}!"
             })
 
     except asyncio.CancelledError:
@@ -983,7 +980,23 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
                 "status_message": f"Ошибка переноса: {exc}"
             })
     finally:
-        BACKGROUND_BATCH_WORKERS.pop(str(user_id), None)
+        if BACKGROUND_BATCH_WORKERS.get(str(user_id)) is asyncio.current_task():
+            BACKGROUND_BATCH_WORKERS.pop(str(user_id), None)
+
+
+class StorePreview(PriceSettings):
+    source: str = Field(min_length=1, max_length=4096)
+    body: Optional[str] = Field(default=None, max_length=8192)
+
+
+@app.post("/api/store/preview")
+async def store_preview(req: StorePreview, current_user: User = Depends(get_current_user)):
+    # No AI calls, article creation, downloads or Telegram requests.
+    amounts = calc_prices(req.source, req)
+    if not amounts:
+        return {"error": "Цена отсутствует или неоднозначна. Публикация будет пропущена."}
+    return {"text": render_card(req.body or req.source, req.source, req, amounts),
+            "base": base_price(req.source, req.currency), "prices": amounts}
 
 
 @app.get("/api/tasks/status")
@@ -1003,6 +1016,11 @@ async def start_tasks(data: dict = None, current_user: User = Depends(get_curren
     if uid in workers:
         raise HTTPException(409, "Сначала остановите или дождитесь фонового переноса фото.")
 
+    if data and data.get("module", "store") == "store" and data.get("run_on_server"):
+        try:
+            PriceSettings.model_validate(data)
+        except ValidationError:
+            raise HTTPException(422, "Проверьте наценки, валюту и порядок порогов.")
     # Если предыдущий фоновый воркер ещё висит — отменяем его перед стартом нового
     old_worker = BACKGROUND_BATCH_WORKERS.pop(uid, None)
     if old_worker and not old_worker.done():
@@ -1206,7 +1224,8 @@ async def batch_fetch(req: FetchRequest, current_user: User = Depends(get_curren
         skip_ids = set()
 
         i = 0
-        while i < len(raw_msgs) and len(result) < req.limit:
+        # Walk the whole window before taking the newest N complete posts.
+        while i < len(raw_msgs):
             msg = raw_msgs[i]
             if msg.id in skip_ids:
                 i += 1
@@ -3616,19 +3635,19 @@ async def prepare_product_parser_post(req, post, donor, user):
     from database.session import async_session
     calculated = prices(post["text"], req) if req.module == "store" else {}
     original = sanitize_donor_text(post["text"])
+    if req.module == "store":
+        if not calculated:
+            raise ValueError("Цена отсутствует или неоднозначна")
+        original = description(original, req.card)
     text = original
-    if req.prompt.strip():
+    if req.prompt.strip() and original:
         async with async_session() as db:
             result = await ai_rewrite(RewriteRequest(text=original, prompt=req.prompt +
-                                      ("\nНе указывай цены: рассчитанные цены добавит сервер." if calculated else ""),
+                                      ("\n" + INSTRUCTION if calculated else ""),
                                       mode="product" if req.module == "store" else "news"), db, user)
             text = result["rewritten_text"]
     if calculated:
-        import re
-        text = "\n".join(line for line in text.splitlines() if not re.search(
-            r"(?:цена|стоимость|опт|дроп|розница|₽|руб|\$|€)", line, re.I)).strip()
-        labels = {"retail": "🏷️ Цена" if req.price_mode == "single" else "🏷️ Розница", "wholesale": "📦 Опт", "drop": "🤝 Дроп"}
-        text += "\n\n" + "\n".join(f"{labels[key]}: {value} {req.currency}" for key, value in calculated.items())
+        text = render_card(text, post["text"], req, calculated)
     article_id = None
     if req.module == "store" and req.create_articles:
         async with async_session() as db:
@@ -3638,7 +3657,7 @@ async def prepare_product_parser_post(req, post, donor, user):
                 wholesale_price=f"{calculated['wholesale']} {req.currency}" if "wholesale" in calculated else None,
                 drop_price=f"{calculated['drop']} {req.currency}" if "drop" in calculated else None,
                 currency=req.currency, source_channel=donor, target_channel=req.targets[0],
-                source_msg_id=post["id"], article_prefix=req.article_prefix), db, user)
+                category=card_category(post["text"]) or "Товар", source_msg_id=post["id"], article_prefix=req.article_prefix), db, user)
             article_id = result["article_id"]
             text += f"\n\n🏷️ Артикул: {result['article_code']}"
             bot_config = (await db.execute(select(OrderBotConfig).limit(1))).scalar_one_or_none()
