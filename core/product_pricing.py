@@ -42,11 +42,16 @@ LABEL = (r"(?:опт(?:ом)? )?от \d+ (?:шт|пар|ед|уп)|опт(?:ом
 AMOUNT = r"(?:\d{1,3}(?:[ \u00a0\u202f]\d{3})+|\d+)(?:[.,]\d{1,2})?"
 UNIT = r"(?:руб(?:лей|ля)?\b|р\b|₽|\$|€|usd\b|rub\b)"
 PRICE = re.compile(
-    rf"(?<!\w)(?:(?P<label>{LABEL})\b[ :–—=\-]*|(?<![+\d.,])(?={AMOUNT} *{UNIT}))"
+    rf"(?<!\w)(?:(?P<label>{LABEL})\b\.?[ :–—=\-]*|(?<![+\d.,])(?={AMOUNT} *{UNIT}))"
     rf"(?P<number>{AMOUNT})(?!\d|[.,]\d| *[-–—] *\d| *%)(?: *(?P<unit>{UNIT}))?(?!\w)", re.I)
 OLD = re.compile(r"\b(?:стар(?:ая|ый)(?: цена| прайс)?|было?|прежняя цена)\b[ :–—=\-]*"
                  + AMOUNT + r"(?: *" + UNIT + r")?", re.I)
-NON_PRODUCT = re.compile(r"\b(?:доставк\w*|пересылк\w*|экономия|скидка|арт(?:икул)?|код|телефон|залог|предоплата|минималка)\b[. :№–—=\-]*$", re.I)
+NON_PRODUCT = re.compile(r"\b(?:доставк\w*(?:\s+до\s+(?:тк|транспортной компании|пвз))?|пересылк\w*|экономия|скидка|арт(?:икул)?|код|телефон|залог|предоплата|минималка)\b[. :№–—=\-]*$", re.I)
+
+
+PACK_TOTAL = re.compile(
+    r"(?:за\s+|/\s*)(?:пачк[ау]|упаковк[ау]|упак|уп|\d+\s*(?:шт|пар|ед))\b"
+    r"|(?:цена|стоимость)\s+(?:пачки|упаковки)\b", re.I)
 
 
 def supplier_amounts(text, currency="₽"):
@@ -56,10 +61,12 @@ def supplier_amounts(text, currency="₽"):
         line = OLD.sub(" ", re.sub(r"~~.*?~~", "", line.replace("*", "").replace("\t", " ")))
         for match in PRICE.finditer(line):
             before = line[:match.start()].rstrip()
-            if re.search(r"\d\s*[-–—/]\s*$", before) or re.search(r"\bот\s*$", before, re.I):
-                return None
             if NON_PRODUCT.search(before):
                 continue
+            if PACK_TOTAL.search(line) or re.search(r"\bот\s*$", before, re.I):
+                return None
+            if re.search(r"\d\s*[-–—/]\s*$", before) and not match["label"]:
+                return None
             unit = (match["unit"] or "").lower()
             if unit and normalize_unit(unit) != normalize_unit(currency):
                 return None
@@ -76,7 +83,7 @@ def supplier_amounts(text, currency="₽"):
 
 def base_price(text, currency="₽"):
     amounts = supplier_amounts(text, currency)
-    return max(amounts.values()) if amounts else None
+    return amounts.get("retail", max(amounts.values())) if amounts else None
 
 
 def normalize_unit(unit):
@@ -87,24 +94,25 @@ def normalize_unit(unit):
 
 
 def prices(text, req):
-    base = base_price(text, getattr(req, "currency", "₽"))
-    if base is None:
+    amounts = supplier_amounts(text, req.currency)
+    if not amounts:
         return {}
+    base = amounts.get("retail", max(amounts.values()))
     options = getattr(req, "card", CardOptions())
     pct = req.single_markup if req.price_mode == "single" else req.retail_markup
     for tier in options.tiers:
         if base >= tier.minimum:
             pct = tier.percent
 
-    def rounded(percent):
-        return int((base * (1 + Decimal(str(percent)) / 100)).quantize(1, rounding=ROUND_HALF_UP))
+    def rounded(percent, cost=base):
+        return int((cost * (1 + Decimal(str(percent)) / 100)).quantize(1, rounding=ROUND_HALF_UP))
 
     retail = rounded(pct)
     if options.round90:
         retail += (90 - retail) % 100
     result = {"retail": retail}
     if req.price_mode != "single":
-        result["wholesale"] = rounded(req.wholesale_markup)
+        result["wholesale"] = rounded(req.wholesale_markup, amounts.get("opt", base))
     if req.price_mode == "three_tier":
-        result["drop"] = rounded(req.drop_markup)
+        result["drop"] = rounded(req.drop_markup, amounts.get("drop", base))
     return result

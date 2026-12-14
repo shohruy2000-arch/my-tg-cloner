@@ -13,6 +13,28 @@ STATUSES = {"new": "Заявка получена", "confirmed": "Подтвер
             "done": "Выполнена", "cancelled": "Отменена"}
 
 
+PACK = re.compile(
+    r"\b(?:в\s+)?(?:пачк[аеу]|упаковк[аеу]|упак|уп)\b[. :–—=\-]*(?:по\s+)?"
+    r"([1-9][0-9]{0,3})\s*(?:шт(?:ук[аи]?)?|ед|пар[ыа]?)\b"
+    r"|\b([1-9][0-9]{0,3})\s*(?:шт(?:ук[аи]?)?|ед|пар[ыа]?)\.?\s+в\s+(?:пачке|упаковке)\b",
+    re.I,
+)
+PACK_LABEL = "Весь размерный ряд"
+
+
+def pack_size(article):
+    # A minimum order, a price, and the number of listed sizes are not pack sizes.
+    text = (article.original_text or "").replace("*", "")
+    values = {int(a or b) for a, b in PACK.findall(text)}
+    return values.pop() if len(values) == 1 else None
+
+
+def check_pack(article, line):
+    n = pack_size(article)
+    if not n or n != line.get("pack_size") or line["size"] != PACK_LABEL or line["quantity"] % n:
+        raise ValueError(f"{article.article_code} · проверьте упаковку. Добавьте товар заново через /cart.")
+
+
 def money(amount, currency):
     return f"{format(amount, 'f').replace('.', ',')} {currency}"
 
@@ -44,7 +66,7 @@ def sizes(article):
 
 DELIVERY = {"pickup": "Пункт выдачи", "courier": "Курьер", "later": "Согласовать позже"}
 MAX_LINES = 10
-LINE_KEYS = ("id", "article_code", "title", "mode", "quantity", "unit", "total", "currency",
+LINE_KEYS = ("pack_size", "id", "article_code", "title", "mode", "quantity", "unit", "total", "currency",
              "stock_key", "size", "color", "foot_size_cm", "height_weight", "owner", "channel")
 
 
@@ -157,6 +179,8 @@ def save_request(session, state, user):
         if (not art or art.article_code != code or not art.is_active or (art.stock and not sizes(art))
                 or art.supplier_owner != line["owner"] or art.target_channel != line["channel"]):
             raise ValueError(f"{code} сейчас недоступен. Измените /cart.")
+        if mode == "wholesale":
+            check_pack(art, line)
         if line.get("stock_key") and line["stock_key"] not in sizes(art):
             raise ValueError(f"{code} · размер закончился. Измените /cart.")
         if quote(art, mode, line["quantity"]) != (line["unit"], line["total"]):

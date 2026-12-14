@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from database.models import Base, ArticleItem, Order, OrderBotConfig, StoreCart
 from database.migrations import upgrade_auth_orders
-from core.checkout import quote
+from core.checkout import quote, pack_size
 from core.supplier_matches import image_keys, compare
 
 
@@ -100,12 +100,53 @@ class Bot(unittest.TestCase):
         self.assertNotIn(order.customer_phone, order.supplier_message)
 
     def test_wholesale(self):
-        self.draft("wholesale")
+        self.set_pack("В пачке 5 шт.")
+        self.click("wholesale")
+        self.send("3")
+        self.assertEqual(self.state()["step"], "qty")
+        self.click("one")
+        self.assertEqual(self.state()["step"], "color")
+        self.send("Белый")
+        self.click("edit0")
+        self.send("6")
+        self.assertEqual(self.state()["step"], "edit")
+        self.send("10")
+        self.checkout("wholesale")
         self.assertNotIn("4180", self.api.send_message.call_args.args[1])
         self.click("submit")
         order, = self.orders()
-        self.assertEqual((order.price_at_order, order.order_total), ("4180 ₽", "12540 ₽"))
-        self.assertIn("12540 ₽", self.api.send_message.call_args_list[-3].args[1])
+        self.assertEqual((order.price_at_order, order.order_total), ("4180 ₽", "41800 ₽"))
+        self.assertIn("41800 ₽", self.api.send_message.call_args_list[-3].args[1])
+
+        self.assertEqual(order.selected_size, "Весь размерный ряд")
+        self.assertEqual(order.quantity, 10)
+
+    def set_pack(self, desc):
+        with Session(self.engine) as s:
+            s.scalar(select(ArticleItem)).original_text = desc
+            s.commit()
+
+    def test_unknown_pack(self):
+        self.click("wholesale")
+        self.assertEqual(self.state()["step"], "mode")
+        self.click("retail")
+        self.assertEqual(self.state()["step"], "qty")
+        for source, expected in [("Опт от 5 шт.", None), ("Пачка 5 шт, упаковка 6 шт", None),
+                                 ("5 штук в упаковке", 5), ("Упаковка: 4 шт.", 4),
+                                 ("Пачка 42–48", None), ("В пачке 0 шт.", None)]:
+            self.assertEqual(pack_size(NS(original_text=source)), expected)
+
+    def test_pack_changed_before_submission(self):
+        self.set_pack("Пачка 5 шт.")
+        self.click("wholesale")
+        self.click("one")
+        self.send("Белый")
+        self.checkout("wholesale")
+        self.set_pack("Пачка 3 шт.")
+        self.click("submit")
+        self.assertFalse(self.orders())
+        self.cart()
+        self.assertEqual(self.state()["items"][0]["quantity"], 5)
 
     def test_drop(self):
         self.draft("drop")

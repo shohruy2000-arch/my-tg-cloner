@@ -120,7 +120,7 @@ from threading import RLock, Thread
 from uuid import uuid4
 from time import monotonic
 from functools import wraps
-from core.checkout import (DELIVERY, MODES, STATUSES, check_group, details, line_from,
+from core.checkout import (DELIVERY, MODES, STATUSES, PACK_LABEL, pack_size, check_pack, check_group, details, line_from,
                            quote, read_cart, save_request, set_cart, show_price, sizes, summary)
 from core.pin_auth import normalize_phone
 import re
@@ -343,7 +343,9 @@ def cart_action(chat, state, action):
                       else "Укажите ваше имя как партнёра. Данные получателя спросим отдельно.")
     if action.startswith("edit"):
         state["index"] = int(action[4:])
-        return prompt(chat, state, "edit", "Введите новое количество или удалите позицию.",
+        n = state["items"][state["index"]].get("pack_size")
+        hint = f"Введите количество штук, кратное {n}." if n else "Введите новое количество или удалите позицию."
+        return prompt(chat, state, "edit", hint,
                       [("remove", "Удалить позицию")])
     if action == "clear":
         return prompt(chat, state, "clear", "Удалить все товары из корзины?", [("erase", "Да, удалить всё")])
@@ -427,13 +429,22 @@ def button(call, chat):
         art = get_article(state["article_code"])
         if not art or not art.is_active:
             return begin(chat, state["article_code"], False)
+        if action == "wholesale":
+            n = pack_size(art)
+            if not n:
+                return bot.send_message(chat, "Опт недоступен до уточнения количества штук в пачке.")
+            unit, total = quote(art, action, n)
+            state.update(mode=action, pack_size=n, unit=unit, total=total, quantity=n, size=PACK_LABEL)
+            return prompt(chat, state, "qty",
+                          f"Опт · весь размерный ряд · {n} шт. в пачке.\n{show_price(state, PUBLIC_PARTNERS)}\n"
+                          f"Введите количество штук, кратное {n}.", [("one", f"1 пачка · {n} шт.")])
         unit, total = quote(art, action, 1)
         state.update(mode=action, unit=unit, total=total, quantity=1)
         prompt(chat, state, "qty", f"{MODES[action]}\n{show_price(state, PUBLIC_PARTNERS)}\n\n"
                "Сколько штук одного размера и цвета нужно? Напишите число или нажмите кнопку.",
                [("one", "1 шт.")])
     elif action == "one":
-        advance(chat, state, "1")
+        advance(chat, state, str(state.get("pack_size", 1)))
     elif action == "measure":
         shoe = state["product_type"] == "shoes"
         prompt(chat, state, "measure", "Укажите длину стопы в см." if shoe else "Укажите рост и вес для подбора размера.",
@@ -459,12 +470,24 @@ def advance(chat, state, text):
         if not re.fullmatch("[1-9][0-9]{0,3}", text):
             return bot.send_message(chat, "Укажите целое количество от 1 до 9999.")
         quantity = int(text)
+        current = state["items"][state["index"]] if step == "edit" else state
+        if current["mode"] == "wholesale":
+            n = current.get("pack_size")
+            if not n:
+                return show_cart(chat, "Удалите старую позицию и добавьте товар заново.")
+            if quantity % n:
+                return bot.send_message(chat, f"Только целые пачки по {n} шт. Введите количество штук.")
         if step == "edit":
             items = list(state["items"])
             line = items[state["index"]].copy()
             art = get_article(line["article_code"])
             if not art or not art.is_active or art.id != line["id"]:
                 return show_cart(chat, "Позиция недоступна. Удалите её из корзины.")
+            if line["mode"] == "wholesale":
+                try:
+                    check_pack(art, line)
+                except ValueError as exc:
+                    return show_cart(chat, str(exc))
             unit, total = quote(art, line["mode"], quantity)
             line.update(quantity=quantity, unit=unit, total=total)
             items[state["index"]] = line
@@ -476,6 +499,10 @@ def advance(chat, state, text):
             return begin(chat, state["article_code"], False)
         unit, total = quote(art, state["mode"], quantity)
         state.update(unit=unit, total=total, quantity=quantity)
+        if state["mode"] == "wholesale":
+            if pack_size(art) != state["pack_size"]:
+                return begin(chat, state["article_code"], False)
+            return ask_color(chat, state)
         select_size(chat, state, art)
     elif step in ("measure", "size"):
         if len(text) > 50:

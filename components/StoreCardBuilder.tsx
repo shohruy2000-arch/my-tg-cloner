@@ -104,7 +104,7 @@ export function StoreCardBuilder({ card, change, pricing }: Props) {
             </div>)}
           </div> : <span>{!valid ? 'Проверьте пороги' : preview.error || (source.trim() ? 'Расчёт…' : 'Введите описание с ценой')}</span>}
         </div>
-        {preview.base != null && <p>База расчёта · {preview.base} {pricing.currency}</p>}
+        {preview.base != null && <p>База розницы · {preview.base} {pricing.currency}</p>}
       </div>
     </div>
   </section>;

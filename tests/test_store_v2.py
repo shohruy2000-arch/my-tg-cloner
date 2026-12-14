@@ -18,13 +18,32 @@ def settings(**card):
 
 class Quotes(unittest.TestCase):
     def test_velora(self):
-        self.assertEqual(prices(SOURCE, settings()), dict(wholesale=4560, drop=4940, retail=7562))
+        self.assertEqual(prices(SOURCE, settings()), dict(wholesale=4080, drop=4940, retail=7562))
 
     def test_article(self):
         self.assertEqual(base_price("Цена 3800 ₽\nАртикул: 9876"), 3800)
 
     def test_old(self):
         self.assertEqual(base_price("Старая цена 4500 ₽\nНовая цена 2900 ₽"), 2900)
+
+    def test_separate_costs(self):
+        for source in (SOURCE + "\nДроп 3600 ₽", "Дроп 3600 ₽\n" + SOURCE):
+            self.assertEqual(prices(source, settings()), dict(wholesale=4080, drop=4680, retail=7562))
+        self.assertEqual(prices("Цена 3800 ₽", settings()), dict(wholesale=4560, drop=4940, retail=7562))
+        self.assertEqual(prices(SOURCE + "\nОпт 3200", settings()), {})
+
+    def test_delivery_not_merchandise(self):
+        self.assertEqual(prices("Доставка до ТК 200 ₽", settings()), {})
+        self.assertEqual(prices(SOURCE + "\nДоставка до транспортной компании: 200 ₽", settings()),
+                         prices(SOURCE, settings()))
+
+    def test_pack_total_is_not_a_unit_price(self):
+        for s in ("Опт 17000 ₽ за пачку", "Цена 17000 за 5 шт.", "Цена упаковки 17000 ₽"):
+            self.assertEqual(prices(s + "\nШтучно 3800 ₽", settings()), {})
+
+    def test_supplier_separators(self):
+        for s in ("Опт от 5 шт. 3400\nШтучно 3800 ₽", "Опт 3400 / Штучно 3800Р"):
+            self.assertEqual(prices(s, settings()), prices(SOURCE, settings()))
 
     def test_non_prices(self):
         for s in ("Артикул: 9876\nРазмер 42–48", "Павильон 1200, 2026 г.", "+7 (901) 000-00-00",
@@ -59,7 +78,7 @@ class Quotes(unittest.TestCase):
 
     def test_modes(self):
         cfg = PriceSettings(price_mode="opt_retail")
-        self.assertEqual(prices(SOURCE, cfg), dict(retail=4940, wholesale=4180))
+        self.assertEqual(prices(SOURCE, cfg), dict(retail=4940, wholesale=3740))
         self.assertEqual(base_price("Опт от 5 шт 2200"), 2200)
 
 
@@ -74,7 +93,7 @@ class Cards(unittest.TestCase):
         self.assertEqual(text.count("Velora"), 1)
         self.assertEqual(text.count("₽"), 1)
         self.assertIn("7562", text)
-        self.assertEqual(quote["wholesale"], 4560)
+        self.assertEqual(quote["wholesale"], 4080)
         for word in ["опт", "дроп", "личные", "9999", "3800", "3400"]:
             self.assertNotIn(word, text.lower())
 
