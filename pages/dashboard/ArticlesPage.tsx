@@ -1,3 +1,5 @@
+import { SupplierOffers, SupplierReport } from '../../components/SupplierOffers';
+import { apiService } from '../../services/apiService';
 import React, { useState, useEffect, useCallback } from 'react';
 import { Package, ShoppingCart, Bot, Plus, Trash2, RefreshCw, ChevronDown, ChevronUp, ToggleLeft, ToggleRight, CheckCircle, ExternalLink, Loader2, Play, Square, Bell, Search, Image as ImageIcon, X } from 'lucide-react';
 import { copyToClipboard } from '../../utils/clipboard';
@@ -34,6 +36,9 @@ interface OrderItem {
   customer_phone?: string;
   customer_username?: string;
   selected_size?: string;
+  selected_color?: string;
+  purchase_mode?: 'retail' | 'wholesale' | 'drop';
+  order_total?: string;
   foot_size_cm?: string;
   height_weight?: string;
   supplier_message?: string;
@@ -156,7 +161,16 @@ const StockEditor: React.FC<{ article: ArticleItem; onSave: (id: string, stock: 
 
 // ─── Main Page ────────────────────────────────────────────────
 export const ArticlesPage: React.FC = () => {
-  const [tab, setTab] = useState<'articles' | 'orders' | 'bot'>('articles');
+  const [tab, setTab] = useState<'articles' | 'orders' | 'bot' | 'suppliers'>('articles');
+
+  const [report, setReport] = useState<SupplierReport>();
+  const [supplierError, setSupplierError] = useState(false);
+  const checkSuppliers = useCallback(async () => {
+    setSupplierError(false);
+    try { setReport(await apiService.suppliers()); }
+    catch { setSupplierError(true); }
+  }, []);
+  useEffect(() => { if (tab === 'suppliers') void checkSuppliers(); }, [tab, checkSuppliers]);
 
   // Articles
   const [articles, setArticles] = useState<ArticleItem[]>([]);
@@ -319,12 +333,13 @@ export const ArticlesPage: React.FC = () => {
       </div>
 
       {/* Tabs */}
-      <div style={{ display: 'flex', gap: 8, background: 'rgba(255,255,255,0.03)', borderRadius: 14, padding: 6, width: 'fit-content' }}>
+      <div style={{ display: 'flex', gap: 8, background: 'rgba(255,255,255,0.03)', borderRadius: 14, padding: 6, width: 'fit-content', maxWidth: '100%', flexWrap: 'wrap' }}>
         {([
           { key: 'articles', label: '📦 Каталог артикулов', badge: articles.length },
           { key: 'orders', label: '🛒 Заказы', badge: newOrdersCount || undefined },
+          { key: 'suppliers', label: 'Поставщики' },
           { key: 'bot', label: '🤖 Бот Заказов' },
-        ] as Array<{ key: 'articles' | 'orders' | 'bot'; label: string; badge?: number }>).map(t => (
+        ] as Array<{ key: 'articles' | 'orders' | 'bot' | 'suppliers'; label: string; badge?: number }>).map(t => (
           <button key={t.key} onClick={() => setTab(t.key)} style={{
             padding: '8px 16px', borderRadius: 10, border: 'none', cursor: 'pointer', fontSize: 13,
             fontWeight: tab === t.key ? 700 : 500,
@@ -343,6 +358,10 @@ export const ArticlesPage: React.FC = () => {
       </div>
 
       {/* ── ARTICLES TAB ─────────────────────────────────────── */}
+      {tab === 'suppliers' && (supplierError ?
+        <button onClick={checkSuppliers}>Не удалось загрузить предложения. Повторить</button> :
+        <SupplierOffers report={report} refresh={checkSuppliers}/>)}
+
       {tab === 'articles' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           {/* Top Bar: Search & Refresh */}
@@ -462,7 +481,7 @@ export const ArticlesPage: React.FC = () => {
                       {article.title}
                     </div>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, fontSize: 12 }}>
-                      {article.price && <span style={{ color: '#10b981', fontWeight: 700 }}>💰 {article.price} {article.currency}</span>}
+                      {article.price && <span style={{ color: '#10b981', fontWeight: 700 }}>💰 {article.price} {article.price.endsWith(article.currency) ? '' : article.currency}</span>}
                       {article.wholesale_price && <span style={{ color: '#f4a623' }}>Опт: {article.wholesale_price}</span>}
                       <span style={{ color: 'rgba(255,255,255,0.4)' }}>📦 В наличии: {totalStock(article.stock)} шт</span>
                       {article.orders_count > 0 && <span style={{ color: '#7c3aed', fontWeight: 700 }}>🛒 {article.orders_count} заказов</span>}
@@ -724,9 +743,14 @@ export const ArticlesPage: React.FC = () => {
                     <div style={{ flex: 1 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 8 }}>
                         <span style={{ background: 'rgba(244,166,35,0.2)', color: '#f4a623', fontWeight: 800, borderRadius: 8, padding: '3px 10px', fontSize: 13 }}>
-                          🏷️ {order.article_code}
+                          #{order.id.slice(-6).toUpperCase()} · {order.article_code}
                         </span>
                         <span style={{ color: s.color, fontSize: 12, fontWeight: 700 }}>{s.label}</span>
+                        {order.purchase_mode && <strong style={{color:'#f4a623'}}>
+                          {{retail:'Розница', wholesale:'Опт', drop:'Дропшиппинг'}[order.purchase_mode]}
+                        </strong>}
+                        <span>{order.quantity || 1} шт.</span>
+                        {order.selected_color && <span>Цвет · {order.selected_color}</span>}
                         {order.selected_size && <span style={{ color: 'rgba(255,255,255,0.7)', fontSize: 13 }}>Размер: <b>{order.selected_size}</b></span>}
                         {order.foot_size_cm && <span style={{ color: '#38bdf8', fontSize: 13, fontWeight: 700 }}>👣 Стопа: <b>{order.foot_size_cm}</b></span>}
                         {order.height_weight && <span style={{ color: '#a78bfa', fontSize: 13, fontWeight: 700 }}>⚖️ Рост/вес: <b>{order.height_weight}</b></span>}
@@ -735,7 +759,9 @@ export const ArticlesPage: React.FC = () => {
                         {order.customer_name && <span>👤 {order.customer_name}</span>}
                         {order.customer_phone && <span>📱 {order.customer_phone}</span>}
                         {order.customer_username && <span>🔗 @{order.customer_username.replace('@', '')}</span>}
-                        {order.price_at_order && <span style={{ color: '#10b981', fontWeight: 700 }}>💰 {order.price_at_order}</span>}
+                        {order.price_at_order && <span style={{ color: '#10b981', fontWeight: 700 }}>💰 {order.price_at_order} за шт.</span>}
+                        {order.order_total && <b>Сумма · {order.order_total}</b>}
+                        {order.purchase_mode && order.purchase_mode !== 'retail' && order.status === 'new' && <span>Согласовать условия</span>}
                       </div>
                       {order.supplier_message && (
                         <div style={{
@@ -946,9 +972,9 @@ export const ArticlesPage: React.FC = () => {
             {[
               ['1', 'Пост публикуется в твой канал с кнопкой «🛒 Заказать (ART-0001)»', '#e63946'],
               ['2', 'Покупатель нажимает кнопку и попадает в твоего бота', '#f4a623'],
-              ['3', 'Бот показывает: фото товара, цены, доступные размеры и остатки', '#10b981'],
-              ['4', 'Покупатель выбирает размер, вводит имя и телефон', '#7c3aed'],
-              ['5', 'Ты получаешь уведомление с заказом прямо в Telegram!', '#3b82f6'],
+              ['3', 'Бот уточняет формат покупки — розница, опт или дропшиппинг', '#10b981'],
+              ['4', 'Покупатель указывает количество, размер, цвет и контакты, затем подтверждает заявку', '#7c3aed'],
+              ['5', 'Заявка появляется в заказах. Покупатель может проверить статус командой /orders', '#3b82f6'],
             ].map(([num, text, color]) => (
               <div key={num} style={{ display: 'flex', gap: 12, marginBottom: 12, alignItems: 'flex-start' }}>
                 <div style={{

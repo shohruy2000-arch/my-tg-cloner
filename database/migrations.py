@@ -9,6 +9,13 @@ from sqlalchemy import inspect, text
 from core.pin_auth import hash_pin
 
 
+STORE_FIELDS = {
+    "orders": {"purchase_mode": "VARCHAR(16)", "order_total": "VARCHAR(100)", "selected_color": "VARCHAR(100)",
+               "quantity": "INTEGER DEFAULT 1"},
+    "article_items": {"supplier_owner": "VARCHAR(36)", "supplier_hashes": "JSON"},
+}
+
+
 def backup_sqlite_before_upgrade(database: str | None) -> Path | None:
     if not database or database == ":memory:":
         return None
@@ -19,7 +26,8 @@ def backup_sqlite_before_upgrade(database: str | None) -> Path | None:
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         needs_upgrade = any(
             table in tables and column not in {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
-            for table, column in (("users", "pin_hash"), ("orders", "status"))
+            for table, column in [("users", "pin_hash"), ("orders", "status")] +
+            [(t, c) for t, cols in STORE_FIELDS.items() for c in cols]
         )
         if not needs_upgrade:
             return None
@@ -37,6 +45,12 @@ def upgrade_auth_orders(connection):
     inspector = inspect(connection)
     user_columns = {column["name"] for column in inspector.get_columns("users")}
     order_columns = {column["name"] for column in inspector.get_columns("orders")}
+    for table, fields in STORE_FIELDS.items():
+        if inspector.has_table(table):
+            existing = {col["name"] for col in inspector.get_columns(table)}
+            for name, definition in fields.items():
+                if name not in existing:
+                    connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {definition}"))
     if "pin_hash" not in user_columns:
         connection.execute(text("ALTER TABLE users ADD COLUMN pin_hash TEXT"))
     if "status" not in order_columns:

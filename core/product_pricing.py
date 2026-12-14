@@ -49,7 +49,7 @@ OLD = re.compile(r"\b(?:стар(?:ая|ый)(?: цена| прайс)?|было
 NON_PRODUCT = re.compile(r"\b(?:доставк\w*|пересылк\w*|экономия|скидка|арт(?:икул)?|код|телефон|залог|предоплата|минималка)\b[. :№–—=\-]*$", re.I)
 
 
-def base_price(text, currency="₽"):
+def supplier_amounts(text, currency="₽"):
     """Never infer prices from bare IDs. Conflicting quotes in one tier need review."""
     amounts = {}
     for line in (text or "").splitlines():
@@ -71,7 +71,12 @@ def base_price(text, currency="₽"):
             amounts.setdefault(group, set()).add(value)
     if not amounts or any(len(values) != 1 for values in amounts.values()):
         return None
-    return max(max(values) for values in amounts.values())
+    return {name: next(iter(values)) for name, values in amounts.items()}
+
+
+def base_price(text, currency="₽"):
+    amounts = supplier_amounts(text, currency)
+    return max(amounts.values()) if amounts else None
 
 
 def normalize_unit(unit):

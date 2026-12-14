@@ -15,6 +15,7 @@ from sqlalchemy import select
 from core.auth import get_current_user
 from core.product_pricing import PriceSettings, prices
 from core.store_cards import category
+from core.supplier_matches import image_keys
 from core import product_images as images
 from core.task_manager import task_managers
 from database.models import ProductParserProfile, ProductParserJob, User, ParsedPostItem
@@ -356,6 +357,7 @@ async def run(job_id, user_id, req, payload, models):
                 continue
             # Text preparation must succeed before paid image edits.
             text, article = await prepare_post(req, post, donor, user)
+            fingerprints = await asyncio.to_thread(image_keys, data) if article else []
             manager.update_state({"status_message": f"Товар {index + 1}: генерация {len(data)} фото"})
             paths = await generate_album(job_id, user_id, data, models, {**payload, "caption": post["text"]}, req.quality,
                                          lambda: manager.get_state()["should_stop"])
@@ -382,6 +384,7 @@ async def run(job_id, user_id, req, payload, models):
                     if article:
                         from database.models import ArticleItem
                         row = await db.get(ArticleItem, article)
+                        row.supplier_hashes = fingerprints
                         row.target_msg_id, row.target_channel = sent_id, destination
                         row.telegram_post_url = f"https://t.me/{destination.lstrip('@')}/{sent_id}"
                         row.media_urls = [str(item.id) for item in sent] if isinstance(sent, list) else [str(sent.id)]

@@ -43,6 +43,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, ValidationError
 from core.product_pricing import PriceSettings, prices as calc_prices, base_price
+from core.supplier_matches import image_keys, compare as compare_suppliers
 from core.store_cards import INSTRUCTION, category as card_category, description, render as render_card
 from sqlalchemy import select, and_, func, delete
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1439,6 +1440,7 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
                             logger.warning(f"Download failed for item in msg {m.id}: {dl_err}")
 
                     if media_files:
+                        supplier_keys = await asyncio.to_thread(image_keys, media_files) if req.article_code else []
                         try:
                             latest_pin = os.path.join(temp_dir, "latest_parsed_garment.jpg")
                             for mf in media_files:
@@ -1525,6 +1527,7 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
                                         art_res = await s_art.execute(select(ArticleItem).where(ArticleItem.article_code == req.article_code))
                                         art_obj = art_res.scalar_one_or_none()
                                         if art_obj:
+                                            art_obj.supplier_hashes = supplier_keys
                                             art_obj.target_channel = clean_dest
                                             art_obj.target_msg_id = sent_msg_id
                                             if sent_msg_ids:
@@ -2670,6 +2673,9 @@ def extract_sizes_and_product_type(text: str, category_hint: str = "") -> tuple[
     is_shoe = any(w in full_txt for w in shoe_keywords)
     is_clothing = any(w in full_txt for w in clothing_keywords)
 
+    if re.search(r"\b(?:размер\s+едины[йи]|едины[йи]\s+размер|one[ -]size)\b", full_txt):
+        return {"one_size": 1}, "shoes" if is_shoe else "clothing"
+
     if is_shoe:
         product_type = "shoes"
     elif is_clothing:
@@ -2762,6 +2768,7 @@ async def create_article(req: ArticleCreateRequest, db: AsyncSession = Depends(g
     clean_title = sanitize_donor_text(req.title or article_code)
 
     article = ArticleItem(
+        supplier_owner=str(current_user.id),
         article_code=article_code,
         title=clean_title,
         description=clean_desc,
@@ -2799,6 +2806,15 @@ async def create_article(req: ArticleCreateRequest, db: AsyncSession = Depends(g
         "article_id": article.id,
         "bot_deeplink": f"https://t.me/{bot_username_val}?start={article_code}"
     }
+
+
+@app.get("/api/store/suppliers")
+async def supplier_matches(db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    rows = (await db.execute(select(ArticleItem).where(
+        ArticleItem.supplier_owner == str(current_user.id), ArticleItem.is_active.is_(True),
+        ArticleItem.source_channel.isnot(None)
+    ).order_by(ArticleItem.created_at.desc()).limit(300))).scalars().all()
+    return {"scanned": len(rows), "pairs": await asyncio.to_thread(compare_suppliers, rows)}
 
 
 @app.get("/api/articles")
@@ -3291,18 +3307,7 @@ def start_order_bot_subprocess():
         except Exception:
             pass
     try:
-        import sqlite3
-        db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "editorial.db")
-        if os.path.exists(db_path):
-            conn = sqlite3.connect(db_path)
-            c = conn.cursor()
-            c.execute("SELECT bot_token, is_active FROM order_bot_configs LIMIT 1")
-            row = c.fetchone()
-            conn.close()
-            if not row or not row[0] or not row[1]:
-                logger.info("[OrderBot] No active bot token in DB yet.")
-                return
-
+        # The child checks the active configuration in the configured database.
         bot_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "order_bot_handler.py")
         ORDER_BOT_PROCESS = subprocess.Popen([sys.executable, bot_script])
         logger.info(f"[OrderBot] Started order bot background process (PID {ORDER_BOT_PROCESS.pid})")
@@ -3367,6 +3372,9 @@ async def list_orders(db: AsyncSession = Depends(get_db), current_user: User = D
                 "customer_phone": o.customer_phone,
                 "customer_username": o.customer_username,
                 "selected_size": o.selected_size,
+                "selected_color": o.selected_color,
+                "purchase_mode": o.purchase_mode,
+                "order_total": o.order_total,
                 "foot_size_cm": o.foot_size_cm,
                 "height_weight": o.height_weight,
                 "supplier_message": o.supplier_message,

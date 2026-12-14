@@ -1,3 +1,4 @@
+import type { SupplierReport } from '../components/SupplierOffers';
 // services/apiService.ts
 // HTTP-клиент к Python backend.
 // Vite proxy в dev-режиме направляет все запросы на http://localhost:8000
@@ -75,6 +76,7 @@ export interface TelegramMessage {
 // API методы
 // ------------------------------------------------------------------
 export const apiService = {
+  suppliers: () => apiFetch<SupplierReport>('/api/store/suppliers'),
   storePreview: (body: string, signal?: AbortSignal) =>
     apiFetch<{ text?: string; base?: number; prices?: { retail: number; drop?: number; wholesale?: number }; error?: string }>('/api/store/preview', { method: 'POST', body, signal }),
 

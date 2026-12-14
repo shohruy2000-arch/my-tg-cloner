@@ -264,6 +264,8 @@ class ArticleItem(Base):
     Хранит остатки, размеры, цены и привязку к боту заказов.
     """
     __tablename__ = "article_items"
+    supplier_owner = Column(String(36), nullable=True)
+    supplier_hashes = Column(JSON, nullable=True)
 
     id = Column(String(36), primary_key=True, default=_uuid)
     article_code = Column(String(50), unique=True, nullable=False)   # ART-0001, SHOE-0042 и т.д.
@@ -316,6 +318,8 @@ class Order(Base):
     Заказ, поступивший через Telegram-бота.
     """
     __tablename__ = "orders"
+    purchase_mode = Column(String(16), nullable=True)
+    order_total = Column(String(100), nullable=True)
 
     id = Column(String(36), primary_key=True, default=_uuid)
     article_id = Column(String(36), ForeignKey("article_items.id", ondelete="CASCADE"), nullable=False)
