@@ -31,6 +31,8 @@ import sys
 import subprocess
 import shutil
 import uuid
+import tempfile
+from core.store_stream import channel_key, delivery_key, next_article_code, collect_posts, follow, new_posts, read_retry, snapshot, unique_channels
 import asyncio
 from contextlib import asynccontextmanager
 from typing import Optional, Literal, List
@@ -639,6 +641,7 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
             manager.update_state({"is_running": False, "status_message": "❌ Не указаны доноры или целевые каналы"})
             return
 
+        donors, targets = unique_channels(donors), unique_channels(targets)
         donor_clean = donors[0]
         manager.update_state({
             "is_running": True,
@@ -653,9 +656,15 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
 
         # Keep each post paired with its own donor for media, dedup and orders.
         sources = list(dict.fromkeys(donors)) if module == "store" else [donor_clean]
-        messages = []
+        messages, cursors = [], {}
+        store_live = module == "store" and live_monitoring
+        if store_live:
+            client = await user_clients.get_client(user)
         for source in sources:
-            batch = await batch_fetch(FetchRequest(channel=source, limit=limit), user, None)
+            if store_live:
+                batch, cursors[source] = await snapshot(client, source, limit)
+            else:
+                batch = await batch_fetch(FetchRequest(channel=source, limit=limit), user, None)
             messages.extend((source, post) for post in batch)
         total_msgs = len(messages)
         manager.update_state({"total": total_msgs})
@@ -674,7 +683,6 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
         # 2. Последовательный цикл по каждому посту (выполняется на сервере!)
         from core.donor_sanitizer import sanitize_donor_text
         p_req = PriceSettings.model_validate(payload) if module == "store" else None
-        store_live = module == "store" and live_monitoring
         skipped_prices = 0
 
         async def message_stream():
@@ -685,17 +693,10 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
                 return
             # Reuse the store worker, including card settings, instead of creating
             # a generic project that drops all markups after the first batch.
-            from core.store_stream import follow
-            client = await user_clients.get_client(user)
             async def fetch_latest(channel, cursor):
-                latest = await client.get_messages(channel, limit=1)
-                if not latest or latest[0].id <= cursor:
-                    return []
-                # Do not publish a partial album while its photos are arriving.
-                if latest[0].date and _time.time() - latest[0].date.timestamp() < 10:
-                    return []
-                return await batch_fetch(FetchRequest(channel=channel, limit=20), user, None)
-            async for item in follow(sources, messages, fetch_latest, manager, max(60, interval_seconds)):
+                return await new_posts(client, channel, cursor)
+            async for item in follow(sources, messages, fetch_latest, manager,
+                                     max(60, interval_seconds), cursors=cursors):
                 total_msgs += 1
                 manager.update_state({"total": total_msgs})
                 yield item
@@ -709,6 +710,13 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
             raw_text = msg.get("text") or ""
             msg_id = msg.get("id")
             item_label = "Товар" if module == "store" else "Пост"
+
+            pending_targets = [target for target in targets if
+                               delivery_key(user.id, target, donor_clean, msg_id) not in PUBLISHED_POST_KEYS]
+            if not pending_targets:
+                manager.add_log(item_label, raw_text, "skipped_duplicate",
+                                {"id": msg_id, "donor": donor_clean, "detail": "Уже опубликовано во всех каналах"})
+                continue
 
             # Фильтр рекламы
             if filter_ads and any(w in raw_text.lower() for w in ("реклама", "подпишись")):
@@ -806,6 +814,10 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
                         article_code = art_res.get("article_code") or ""
                 except Exception as art_err:
                     logger.warning(f"[AutonomousWorker] Failed to create article: {art_err}")
+                if not article_code:
+                    manager.add_log(item_label, raw_text, "error", {"id": msg_id, "donor": donor_clean,
+                                    "detail": "Не удалось создать артикул. Публикация отменена."})
+                    continue
 
             if article_code:
                 processed_text += f"\n\n🏷️ **Артикул:** `{article_code}`"
@@ -820,8 +832,9 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
             is_skipped = False
             skip_detail = "Пропущен (дубликат)"
             publish_success = False
+            sent_targets = []
 
-            for target in targets:
+            for target in pending_targets:
                 if manager.get_state()["should_stop"]:
                     break
                 manager.update_state({
@@ -853,9 +866,12 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
                         skip_detail = send_res.get("detail") or "Пропущен (дубликат)"
                     elif send_res:
                         publish_success = True
+                        sent_targets.append(target)
                         last_media_count = send_res.get("media_count") or (1 if send_res.get("has_media") else 0)
                 except Exception as send_err:
                     logger.warning(f"[AutonomousWorker] Failed sending to {target}: {send_err}")
+                    manager.add_log(item_label, raw_text, "error", {"id": msg_id, "donor": donor_clean,
+                                    "detail": f"{target}: отправка не подтверждена. Проверьте канал перед повтором."})
 
             if manager.get_state()["should_stop"]:
                 break
@@ -879,15 +895,16 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
                 try:
                     from database.models import MiniAppPost
                     async with async_session() as db:
-                        db.add(MiniAppPost(
-                            title=processed_text.split("\n")[0][:120] or f"Товар #{i + 1}",
-                            text=processed_text,
-                            price=f"{calculated['retail']} {currency}" if calculated.get("retail") else None,
-                            source_channel=donor_clean,
-                            target_channel=targets[0],
-                            category=card_category(raw_text) or "Store",
-                            media_urls=[]
-                        ))
+                        for destination in sent_targets:
+                            db.add(MiniAppPost(
+                                title=processed_text.split("\n")[0][:120] or f"Товар #{i + 1}",
+                                text=processed_text,
+                                price=f"{calculated['retail']} {currency}" if calculated.get("retail") else None,
+                                source_channel=donor_clean,
+                                target_channel=destination,
+                                category=card_category(raw_text) or "Store",
+                                media_urls=[]
+                            ))
                         await db.commit()
                 except Exception as ma_err:
                     logger.warning(f"[AutonomousWorker] MiniApp sync error: {ma_err}")
@@ -1113,7 +1130,8 @@ def clean_channel_identifier(channel_str: str) -> str:
 # ДЕДУПЛИКАЦИЯ: Память опубликованных постов
 # ============================================================
 
-PUBLISHED_POST_KEYS = set()    # Набор видов: "{clean_src}:{msg_id}"
+SEND_LOCKS = [asyncio.Lock() for _ in range(128)]
+PUBLISHED_POST_KEYS = set()
 PUBLISHED_TEXT_HASHES = set()  # Хэши текстов
 PUBLISHED_IMAGE_HASHES: List[dict] = []  # [{"time": datetime, "hash": ImageHash, "key": str}]
 
@@ -1123,10 +1141,10 @@ def get_simple_hash(text: str) -> str:
     if not text:
         return ""
     clean = re.sub(r'\s+', '', text.lower())
-    return hashlib.md5(clean[:300].encode('utf-8')).hexdigest()
+    return hashlib.md5(clean.encode('utf-8')).hexdigest()
 
 
-def is_visual_duplicate(image_path: str, max_age_hours: int = 24, max_distance: int = 8) -> bool:
+def is_visual_duplicate(image_path: str, max_age_hours: int = 24, max_distance: int = 8, *, scope) -> bool:
     """
     Проверяет, выкладывалось ли визуально идентичное фото за последние 24 часа.
     Использует dhash/phash через ImageHash.
@@ -1152,6 +1170,8 @@ def is_visual_duplicate(image_path: str, max_age_hours: int = 24, max_distance: 
         PUBLISHED_IMAGE_HASHES = [item for item in PUBLISHED_IMAGE_HASHES if item["time"] > cutoff]
 
         for item in PUBLISHED_IMAGE_HASHES:
+            if item["scope"] != scope:
+                continue
             distance = new_hash - item["hash"]
             if distance <= max_distance:
                 logger.info(f"[Visual Deduplication] Duplicate photo detected! Distance {distance} <= {max_distance} (key: {item.get('key')})")
@@ -1162,7 +1182,7 @@ def is_visual_duplicate(image_path: str, max_age_hours: int = 24, max_distance: 
         return False
 
 
-def register_image_hash(image_path: str, key: str = ""):
+def register_image_hash(image_path: str, key: str = "", *, scope):
     """Регистрирует хэш фото в глобальной памяти за последние 24 часа."""
     if not os.path.exists(image_path):
         return
@@ -1176,7 +1196,7 @@ def register_image_hash(image_path: str, key: str = ""):
 
         with Image.open(image_path) as img:
             h = imagehash.phash(img)
-        PUBLISHED_IMAGE_HASHES.append({"time": datetime.utcnow(), "hash": h, "key": key})
+        PUBLISHED_IMAGE_HASHES.append({"time": datetime.utcnow(), "hash": h, "key": key, "scope": scope})
         logger.info(f"[Visual Deduplication] Registered photo hash for key: {key}")
     except Exception as e:
         logger.warning(f"[Visual Deduplication] Failed to register image hash for {image_path}: {e}")
@@ -1209,110 +1229,7 @@ async def batch_fetch(req: FetchRequest, current_user: User = Depends(get_curren
         # Сортируем по ID по возрастанию (хронологический порядок: старые -> новые)
         raw_msgs.sort(key=lambda m: m.id)
 
-        # Предварительная группировка альбомов по grouped_id:
-        # grouped_id -> { "msgs": [...], "caption": "...", "first_id": 123 }
-        groups_by_id = {}
-        for m in raw_msgs:
-            gid = getattr(m, "grouped_id", None)
-            if gid:
-                if gid not in groups_by_id:
-                    groups_by_id[gid] = {"msgs": [], "caption": "", "first_id": m.id}
-                groups_by_id[gid]["msgs"].append(m)
-                if m.text and len(m.text.strip()) > len(groups_by_id[gid]["caption"]):
-                    groups_by_id[gid]["caption"] = m.text.strip()
-
-        result = []
-        skip_ids = set()
-
-        i = 0
-        # Walk the whole window before taking the newest N complete posts.
-        while i < len(raw_msgs):
-            msg = raw_msgs[i]
-            if msg.id in skip_ids:
-                i += 1
-                continue
-
-            gid = getattr(msg, "grouped_id", None)
-
-            # --- СЛУЧАЙ 1: Сообщение является частью альбома (grouped_id) ---
-            if gid and gid in groups_by_id:
-                g_data = groups_by_id[gid]
-                # Добавляем все фото этого альбома в skip_ids, чтобы не дублировать
-                for am in g_data["msgs"]:
-                    skip_ids.add(am.id)
-
-                caption = g_data["caption"]
-                first_msg_id = g_data["first_id"]
-
-                # Если внутри альбома не было текста — проверяем следующий пост
-                if not caption:
-                    last_idx = max(raw_msgs.index(am) for am in g_data["msgs"])
-                    if last_idx + 1 < len(raw_msgs):
-                        next_m = raw_msgs[last_idx + 1]
-                        if next_m.text and not (next_m.photo or next_m.video or next_m.document or next_m.media):
-                            caption = next_m.text.strip()
-                            skip_ids.add(next_m.id)
-
-                # Добавляем только если текст реальный и имеет смысл (не просто короткое слово)
-                if caption and len(caption) >= 10:
-                    result.append({
-                        "id": first_msg_id,
-                        "text": caption,
-                        "date": msg.date.isoformat() if msg.date else "",
-                        "media_type": "photo",
-                        "grouped_id": gid,
-                        "url": f"https://t.me/{clean_target.lstrip('@')}/{first_msg_id}",
-                    })
-                i += 1
-                continue
-
-            # --- СЛУЧАЙ 2: Одиночное сообщение (без grouped_id) ---
-            has_media = bool(msg.photo or msg.video or msg.document or msg.media)
-            text = (msg.text or "").strip()
-
-            # Одиночное медиа без текста — ищем следующий пост с текстом
-            if has_media and not text:
-                skip_ids.add(msg.id)
-                if i + 1 < len(raw_msgs):
-                    next_m = raw_msgs[i + 1]
-                    if next_m.text and not (next_m.photo or next_m.video or next_m.document or next_m.media):
-                        matched_text = next_m.text.strip()
-                        skip_ids.add(next_m.id)
-                        if len(matched_text) >= 10:
-                            result.append({
-                                "id": msg.id,
-                                "text": matched_text,
-                                "date": msg.date.isoformat() if msg.date else "",
-                                "media_type": "photo",
-                                "grouped_id": None,
-                                "url": f"https://t.me/{clean_target.lstrip('@')}/{msg.id}",
-                            })
-                i += 1
-                continue
-
-            # Одиночное сообщение с текстом
-            if text and len(text) >= 10:
-                skip_ids.add(msg.id)
-                media_msg_id = msg.id
-                if not has_media and i > 0:
-                    prev_m = raw_msgs[i - 1]
-                    if (prev_m.photo or prev_m.media) and not (prev_m.text or "").strip():
-                        media_msg_id = prev_m.id
-                        has_media = True
-
-                result.append({
-                    "id": media_msg_id,
-                    "text": text,
-                    "date": msg.date.isoformat() if msg.date else "",
-                    "media_type": "photo" if has_media else "none",
-                    "grouped_id": None,
-                    "url": f"https://t.me/{clean_target.lstrip('@')}/{msg.id}",
-                })
-                i += 1
-                continue
-
-            skip_ids.add(msg.id)
-            i += 1
+        result = collect_posts(raw_msgs, clean_target)
 
         # Сохраняем фото последнего запарсенного поста для примерки
         try:
@@ -1360,6 +1277,14 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
         client = await user_clients.get_client(current_user)
     except ValueError as e:
         raise HTTPException(status_code=401, detail=str(e))
+    dest = clean_channel_identifier(req.destination)
+    scope = (str(current_user.id), channel_key(dest))
+    async with SEND_LOCKS[hash(scope) % len(SEND_LOCKS)]:
+        return await _send_once(req, client, scope)
+
+
+async def _send_once(req, client, scope):
+    scratch = None
     try:
         clean_dest = clean_channel_identifier(req.destination)
         clean_src = clean_channel_identifier(req.source_channel) if req.source_channel else ""
@@ -1369,8 +1294,9 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
         req.text = sanitize_donor_text(req.text, allowed_bot=req.bot_username)
 
         # 1. Защита от дубликатов: Проверка по ID поста и хешу текста
-        msg_key = f"{clean_src}:{req.msg_id}" if clean_src and req.msg_id else None
-        text_hash = get_simple_hash(req.text)
+        msg_key = delivery_key(scope[0], scope[1], clean_src, req.msg_id) if clean_src and req.msg_id else None
+        digest = get_simple_hash(req.text)
+        text_hash = (scope, digest) if digest else None
 
         if msg_key and msg_key in PUBLISHED_POST_KEYS:
             logger.info(f"[Deduplication] Skip duplicate post key: {msg_key}")
@@ -1391,53 +1317,28 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
         if clean_src and req.msg_id and req.download_media:
             try:
                 src_entity = await client.get_entity(clean_src)
-                src_msg = await client.get_messages(src_entity, ids=req.msg_id)
-
-                # Получаем сообщения вокруг req.msg_id (от msg_id-15 до msg_id+15)
-                neighbor_ids = list(range(max(1, req.msg_id - 15), req.msg_id + 16))
-                around_msgs_raw = await client.get_messages(src_entity, ids=neighbor_ids)
-                around_msgs = [m for m in around_msgs_raw if m is not None]
-
-                # 💡 Если картинки отправлены отдельным постом (до или после текста) — ищем их у соседей!
-                if src_msg and not src_msg.media:
-                    for m_item in sorted(around_msgs, key=lambda m: abs(m.id - req.msg_id)):
-                        if m_item and m_item.media:
-                            src_msg = m_item
-                            logger.info(f"[Media Stitcher] Bound neighbor media msg {m_item.id} to text msg {req.msg_id}")
-                            break
-
-                if src_msg and src_msg.media:
+                src_msg = await read_retry(client.get_messages, src_entity, ids=req.msg_id)
+                if not src_msg:
+                    raise ValueError("Исходное сообщение недоступно")
+                if src_msg.media:
                     temp_dir = os.path.join(os.getcwd(), "temp_media")
                     os.makedirs(temp_dir, exist_ok=True)
-
-                    # Проверяем, является ли пост частью медиа-альбома (группы фото/видео)
+                    scratch = tempfile.TemporaryDirectory(dir=temp_dir)
                     grouped_msgs = [src_msg]
-                    grouped_id = getattr(src_msg, "grouped_id", None)
-                    if grouped_id:
-                        album_items = [
-                            m for m in around_msgs
-                            if getattr(m, "grouped_id", None) == grouped_id and m.media
-                        ]
-                        if album_items:
-                            grouped_msgs = sorted(album_items, key=lambda m: m.id)
-                    else:
-                        # Если grouped_id нет, но есть последовательные сообщения с фото/видео (галерея)
-                        adjacent_media = [
-                            m for m in around_msgs
-                            if m.media and (m.id == src_msg.id or (abs(m.id - src_msg.id) <= 4 and (not m.text or len(m.text.strip()) < 10)))
-                        ]
-                        if len(adjacent_media) > 1:
-                            grouped_msgs = sorted(adjacent_media, key=lambda m: m.id)
-
-                    # Скачиваем ВСЕ медиа-файлы альбома
+                    gid = getattr(src_msg, "grouped_id", None)
+                    if gid:
+                        ids = list(range(max(1, src_msg.id - 15), src_msg.id + 16))
+                        nearby = await read_retry(client.get_messages, src_entity, ids=ids)
+                        grouped_msgs = sorted((m for m in nearby if m and getattr(m, "grouped_id", None) == gid),
+                                              key=lambda m: m.id)
+                        if not any(m.id == src_msg.id for m in grouped_msgs) or any(not m.media for m in grouped_msgs):
+                            raise ValueError("Не удалось получить полный альбом")
                     media_files = []
                     for m in grouped_msgs:
-                        try:
-                            f_path = await client.download_media(m, file=temp_dir)
-                            if f_path and os.path.exists(f_path):
-                                media_files.append(f_path)
-                        except Exception as dl_err:
-                            logger.warning(f"Download failed for item in msg {m.id}: {dl_err}")
+                        path = await read_retry(client.download_media, m, file=scratch.name)
+                        if not path or not os.path.isfile(path) or not os.path.getsize(path):
+                            raise ValueError(f"Не удалось скачать файл {m.id}")
+                        media_files.append(path)
 
                     if media_files:
                         supplier_keys = await asyncio.to_thread(image_keys, media_files) if req.article_code else []
@@ -1454,7 +1355,7 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
                             if req.article_code:
                                 is_photo_dup = False
                                 for f_path in media_files:
-                                    if is_visual_duplicate(f_path, max_age_hours=24, max_distance=8):
+                                    if is_visual_duplicate(f_path, max_age_hours=24, max_distance=8, scope=scope):
                                         is_photo_dup = True
                                         break
 
@@ -1484,27 +1385,12 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
                                     logger.warning(f"[BatchSend] Media enhancement failed: {wm_err}, proceeding with original media")
 
                             # Публикация в канал (единым постом/альбомом с описанием)
-                            sent_res = None
+                            if len(media_files) != len(grouped_msgs):
+                                raise ValueError("Неполный альбом после обработки")
                             if len(media_files) == 1:
-                                try:
-                                    sent_res = await client.send_file(
-                                        clean_dest,
-                                        media_files[0],
-                                        caption=req.text,
-                                        buttons=buttons
-                                    )
-                                except Exception:
-                                    sent_res = await client.send_file(
-                                        clean_dest,
-                                        media_files[0],
-                                        caption=req.text
-                                    )
+                                sent_res = await client.send_file(clean_dest, media_files[0], caption=req.text, buttons=buttons)
                             else:
-                                sent_res = await client.send_file(
-                                    clean_dest,
-                                    media_files,
-                                    caption=req.text
-                                )
+                                sent_res = await client.send_file(clean_dest, media_files, caption=req.text)
 
                             sent_msg_ids = []
                             sent_msg_id = None
@@ -1516,6 +1402,12 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
                                     sent_msg_id = getattr(sent_res, 'id', None)
                                     sent_msg_ids = [sent_msg_id] if sent_msg_id else []
 
+                            if not sent_msg_id or len(sent_msg_ids) != len(media_files):
+                                raise ValueError("Telegram не подтвердил отправку всего альбома")
+                            if msg_key:
+                                PUBLISHED_POST_KEYS.add(msg_key)
+                            if text_hash:
+                                PUBLISHED_TEXT_HASHES.add(text_hash)
                             clean_ch_name = clean_dest.lstrip('@')
                             post_url = f"https://t.me/{clean_ch_name}/{sent_msg_id}" if sent_msg_id else None
 
@@ -1628,10 +1520,8 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
                             logger.info(f"Published media ({len(media_files)} files) for msg {req.msg_id} to {clean_dest}")
 
                             # Регистрируем в памяти дубликатов (текст + ID + хэш картинок)
-                            if msg_key: PUBLISHED_POST_KEYS.add(msg_key)
-                            if text_hash: PUBLISHED_TEXT_HASHES.add(text_hash)
                             for f_path in media_files:
-                                register_image_hash(f_path, key=msg_key or req.article_code or "")
+                                register_image_hash(f_path, scope=scope, key=msg_key or req.article_code or "")
 
                             return {"status": "sent", "has_media": True, "media_count": len(media_files), "sent_msg_id": sent_msg_id, "telegram_post_url": post_url}
                         finally:
@@ -1641,19 +1531,18 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
                                         os.remove(f_path)
                                 except Exception:
                                     pass
-            except (UsernameNotOccupiedError, UsernameInvalidError, ChannelPrivateError, ChatAdminRequiredError):
+            except Exception:
+                logger.warning("Ошибка обработки медиа %s. Повторная отправка отключена.", req.msg_id)
                 raise
-            except Exception as media_err:
-                logger.warning(f"Media album download/send failed for msg {req.msg_id}: {media_err}, falling back to text message")
 
-        # Обычная отправка текста если медиа нет или отключено
-        sent_txt_res = None
-        try:
-            sent_txt_res = await client.send_message(clean_dest, req.text, buttons=buttons)
-        except Exception:
-            sent_txt_res = await client.send_message(clean_dest, req.text)
-
-        sent_msg_id = getattr(sent_txt_res, 'id', None) if sent_txt_res else None
+        sent_txt_res = await client.send_message(clean_dest, req.text, buttons=buttons)
+        sent_msg_id = getattr(sent_txt_res, "id", None)
+        if not sent_msg_id:
+            raise ValueError("Telegram не подтвердил отправку")
+        if msg_key:
+            PUBLISHED_POST_KEYS.add(msg_key)
+        if text_hash:
+            PUBLISHED_TEXT_HASHES.add(text_hash)
         clean_ch_name = clean_dest.lstrip('@')
         post_url = f"https://t.me/{clean_ch_name}/{sent_msg_id}" if sent_msg_id else None
 
@@ -1696,9 +1585,6 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
         except Exception as p_log_err:
             logger.warning(f"Could not log to parsed_posts: {p_log_err}")
 
-        # Регистрируем в памяти дубликатов
-        if msg_key: PUBLISHED_POST_KEYS.add(msg_key)
-        if text_hash: PUBLISHED_TEXT_HASHES.add(text_hash)
 
         return {"status": "sent", "has_media": False, "sent_msg_id": sent_msg_id, "telegram_post_url": post_url}
     except FloodWaitError as e:
@@ -1716,6 +1602,9 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
     except Exception as e:
         logger.error(f"batch_send failed: {e}")
         raise HTTPException(status_code=400, detail=f"Не удалось отправить в канал '{req.destination}': {e}")
+    finally:
+        if scratch is not None:
+            scratch.cleanup()
 
 
 # ============================================================
@@ -2744,11 +2633,9 @@ class OrderStatusUpdateRequest(BaseModel):
 async def _generate_article_code(db: AsyncSession, prefix: str = "ART") -> str:
     """Генерирует уникальный артикул вида ART-0001, ART-0002, ..."""
     result = await db.execute(
-        select(ArticleItem).where(ArticleItem.article_code.like(f"{prefix}-%")).order_by(ArticleItem.created_at.desc())
+        select(ArticleItem.article_code).where(ArticleItem.article_code.startswith(prefix + "-", autoescape=True))
     )
-    existing = result.scalars().all()
-    next_num = len(existing) + 1
-    return f"{prefix}-{str(next_num).zfill(4)}"
+    return next_article_code(prefix, result.scalars())
 
 
 @app.post("/api/articles")
@@ -2786,8 +2673,20 @@ async def create_article(req: ArticleCreateRequest, db: AsyncSession = Depends(g
         telegram_post_url=req.telegram_post_url,
         source_msg_id=req.source_msg_id
     )
-    db.add(article)
-    await db.commit()
+    from sqlalchemy.exc import IntegrityError
+    for attempt in range(3):
+        db.add(article)
+        try:
+            await db.commit()
+            break
+        except IntegrityError:
+            await db.rollback()
+            if attempt == 2:
+                raise
+            candidate = await _generate_article_code(db, req.article_prefix or "ART")
+            if candidate == article_code:
+                raise
+            article.article_code = article_code = candidate
     await db.refresh(article)
     logger.info(f"Created article {article_code} | Type: {final_product_type} | Sizes: {list(final_stock.keys())}")
     # Получаем username бота из конфига (если настроен)
