@@ -3213,6 +3213,8 @@ async def delete_article(article_id: str, db: AsyncSession = Depends(get_db), cu
     article = result.scalar_one_or_none()
     if not article:
         raise HTTPException(status_code=404, detail="Article not found")
+    if await db.scalar(select(Order.id).where(Order.article_id == article.id, Order.items.isnot(None)).limit(1)):
+        raise HTTPException(409, "С этим артикулом связана заявка. Снимите товар с продажи, чтобы сохранить историю.")
     await db.delete(article)
     await db.commit()
     return {"status": "deleted"}
@@ -3354,11 +3356,22 @@ async def stop_order_bot(db: AsyncSession = Depends(get_db), current_user: User 
 
 # ── Orders ────────────────────────────────────────────────────
 
+def visible_orders(user):
+    # A cart can only contain products from the same owner. Legacy unassigned
+    # products are available to admins or a single active shop account.
+    query = select(Order).join(ArticleItem, Order.article_id == ArticleItem.id)
+    if user.is_admin:
+        return query
+    other_active = select(User.id).where(User.is_active.is_(True), User.id != user.id).exists()
+    return query.where((ArticleItem.supplier_owner == str(user.id)) |
+                       (ArticleItem.supplier_owner.is_(None) & ~other_active))
+
+
 @app.get("/api/orders")
 async def list_orders(db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Получить все заказы."""
     result = await db.execute(
-        select(Order).order_by(Order.created_at.desc()).limit(200)
+        visible_orders(current_user).order_by(Order.created_at.desc()).limit(200)
     )
     orders = result.scalars().all()
     return {
@@ -3374,6 +3387,8 @@ async def list_orders(db: AsyncSession = Depends(get_db), current_user: User = D
                 "selected_size": o.selected_size,
                 "selected_color": o.selected_color,
                 "purchase_mode": o.purchase_mode,
+                "items": o.items,
+                "shipment": o.shipment,
                 "order_total": o.order_total,
                 "foot_size_cm": o.foot_size_cm,
                 "height_weight": o.height_weight,
@@ -3392,7 +3407,7 @@ async def list_orders(db: AsyncSession = Depends(get_db), current_user: User = D
 @app.put("/api/orders/{order_id}/status")
 async def update_order_status(order_id: str, req: OrderStatusUpdateRequest, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Обновить статус заказа."""
-    result = await db.execute(select(Order).where(Order.id == order_id))
+    result = await db.execute(visible_orders(current_user).where(Order.id == order_id))
     order = result.scalar_one_or_none()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
@@ -3437,7 +3452,7 @@ async def get_activity_history(db: AsyncSession = Depends(get_db), current_user:
 
     # 2. Заказы покупателей
     res_orders = await db.execute(
-        select(Order).order_by(Order.created_at.desc()).limit(50)
+        visible_orders(current_user).order_by(Order.created_at.desc()).limit(50)
     )
     orders = res_orders.scalars().all()
     for o in orders:
@@ -3446,7 +3461,7 @@ async def get_activity_history(db: AsyncSession = Depends(get_db), current_user:
         color_str = f", цвет: {o.selected_color}" if getattr(o, 'selected_color', None) else ""
         history_items.append({
             "id": f"ord-{o.id}",
-            "action": f"🛍️ Заказ товара {o.article_code}",
+            "action": f"🛍️ Заявка #{o.id[-6:].upper()} · {o.quantity or 1} шт.",
             "details": f"Покупатель: {o.customer_name or 'Клиент'} ({o.customer_phone or 'тел. не указан'}{size_str}{color_str})",
             "type": "success",
             "time": dt.strftime("%H:%M:%S"),

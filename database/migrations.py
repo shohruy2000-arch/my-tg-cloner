@@ -10,7 +10,7 @@ from core.pin_auth import hash_pin
 
 
 STORE_FIELDS = {
-    "orders": {"purchase_mode": "VARCHAR(16)", "order_total": "VARCHAR(100)", "selected_color": "VARCHAR(100)",
+    "orders": {"items": "JSON", "shipment": "JSON", "purchase_mode": "VARCHAR(16)", "order_total": "VARCHAR(100)", "selected_color": "VARCHAR(100)",
                "quantity": "INTEGER DEFAULT 1"},
     "article_items": {"supplier_owner": "VARCHAR(36)", "supplier_hashes": "JSON"},
 }

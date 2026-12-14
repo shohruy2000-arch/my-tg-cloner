@@ -313,11 +313,21 @@ class OrderBotConfig(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
+class StoreCart(Base):
+    """Only selected products persist. Addresses and contacts stay in the draft until submit."""
+    __tablename__ = "store_carts"
+    key = Column(String(96), primary_key=True)
+    items = Column(JSON, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
 class Order(Base):
     """
     Заказ, поступивший через Telegram-бота.
     """
     __tablename__ = "orders"
+    items = Column(JSON, nullable=True)
+    shipment = Column(JSON, nullable=True)
     purchase_mode = Column(String(16), nullable=True)
     order_total = Column(String(100), nullable=True)
 

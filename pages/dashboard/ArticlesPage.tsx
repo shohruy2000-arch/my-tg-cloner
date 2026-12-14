@@ -37,6 +37,10 @@ interface OrderItem {
   customer_username?: string;
   selected_size?: string;
   selected_color?: string;
+  items?: Array<{article_code: string; title: string; size: string; color: string; quantity: number;
+    unit?: string; total?: string; supplier_request?: string; source?: string; foot_size_cm?: string; height_weight?: string}>;
+  shipment?: {method: string; city?: string; address?: string; recipient?: string;
+    recipient_phone?: string; reference?: string};
   purchase_mode?: 'retail' | 'wholesale' | 'drop';
   order_total?: string;
   foot_size_cm?: string;
@@ -244,7 +248,8 @@ export const ArticlesPage: React.FC = () => {
 
   const handleDeleteArticle = async (id: string) => {
     if (!confirm('Удалить товар и все связанные заказы?')) return;
-    await fetch(`/api/articles/${id}`, { method: 'DELETE' });
+    const res = await fetch(`/api/articles/${id}`, { method: 'DELETE' });
+    if (!res.ok) { alert((await res.json()).detail || 'Не удалось удалить товар'); return; }
     fetchArticles();
   };
 
@@ -740,30 +745,56 @@ export const ArticlesPage: React.FC = () => {
                   borderColor: `${s.color}44`
                 }}>
                   <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
-                    <div style={{ flex: 1 }}>
+                    <div style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 8 }}>
                         <span style={{ background: 'rgba(244,166,35,0.2)', color: '#f4a623', fontWeight: 800, borderRadius: 8, padding: '3px 10px', fontSize: 13 }}>
-                          #{order.id.slice(-6).toUpperCase()} · {order.article_code}
+                          #{order.id.slice(-6).toUpperCase()} · {order.items && order.items.length > 1 ? 'Корзина' : order.article_code}
                         </span>
                         <span style={{ color: s.color, fontSize: 12, fontWeight: 700 }}>{s.label}</span>
                         {order.purchase_mode && <strong style={{color:'#f4a623'}}>
                           {{retail:'Розница', wholesale:'Опт', drop:'Дропшиппинг'}[order.purchase_mode]}
                         </strong>}
                         <span>{order.quantity || 1} шт.</span>
-                        {order.selected_color && <span>Цвет · {order.selected_color}</span>}
-                        {order.selected_size && <span style={{ color: 'rgba(255,255,255,0.7)', fontSize: 13 }}>Размер: <b>{order.selected_size}</b></span>}
-                        {order.foot_size_cm && <span style={{ color: '#38bdf8', fontSize: 13, fontWeight: 700 }}>👣 Стопа: <b>{order.foot_size_cm}</b></span>}
-                        {order.height_weight && <span style={{ color: '#a78bfa', fontSize: 13, fontWeight: 700 }}>⚖️ Рост/вес: <b>{order.height_weight}</b></span>}
+                        {!order.items?.length && order.selected_color && <span>Цвет · {order.selected_color}</span>}
+                        {!order.items?.length && order.selected_size && <span style={{ color: 'rgba(255,255,255,0.7)', fontSize: 13 }}>Размер: <b>{order.selected_size}</b></span>}
+                        {!order.items?.length && order.foot_size_cm && <span style={{ color: '#38bdf8', fontSize: 13, fontWeight: 700 }}>👣 Стопа: <b>{order.foot_size_cm}</b></span>}
+                        {!order.items?.length && order.height_weight && <span style={{ color: '#a78bfa', fontSize: 13, fontWeight: 700 }}>⚖️ Рост/вес: <b>{order.height_weight}</b></span>}
                       </div>
                       <div style={{ fontSize: 13, color: 'rgba(255,255,255,0.7)', display: 'flex', flexWrap: 'wrap', gap: '6px 20px' }}>
                         {order.customer_name && <span>👤 {order.customer_name}</span>}
                         {order.customer_phone && <span>📱 {order.customer_phone}</span>}
                         {order.customer_username && <span>🔗 @{order.customer_username.replace('@', '')}</span>}
-                        {order.price_at_order && <span style={{ color: '#10b981', fontWeight: 700 }}>💰 {order.price_at_order} за шт.</span>}
+                        {!order.items?.length && order.price_at_order && <span style={{ color: '#10b981', fontWeight: 700 }}>💰 {order.price_at_order} за шт.</span>}
                         {order.order_total && <b>Сумма · {order.order_total}</b>}
                         {order.purchase_mode && order.purchase_mode !== 'retail' && order.status === 'new' && <span>Согласовать условия</span>}
                       </div>
-                      {order.supplier_message && (
+                      {!!order.items?.length && <div style={{marginTop: 12, overflowWrap: 'anywhere'}}>
+                        {order.items.map((line, i) => <div key={i} style={{borderTop: '1px solid #ffffff20', padding: '10px 0'}}>
+                          <strong>{line.article_code} · {line.title}</strong>
+                          {line.source && <div style={{color: '#80cbfa'}}>Поставщик · {line.source}</div>}
+                          <div style={{color: '#c8cbd2', marginTop: 4}}>
+                            {[line.size, line.color, line.foot_size_cm, line.height_weight].filter(Boolean).join(' · ')}
+                          </div>
+                          <div style={{color: '#49d9a8'}}>{line.quantity} шт. {line.unit && line.total ?
+                            '× ' + line.unit + ' = ' + line.total : '· цена по согласованию'}</div>
+                          {line.supplier_request && <details style={{marginTop: 6}}>
+                            <summary style={{cursor:'pointer', color:'#80cbfa'}}>Запрос поставщику</summary>
+                            <div style={{whiteSpace:'pre-wrap', margin:'6px 0'}}>{line.supplier_request}</div>
+                            <button type="button" style={{color:'#f4a623', cursor:'pointer'}}
+                              onClick={async () => alert(await copyToClipboard(line.supplier_request || '') ?
+                                'Запрос скопирован' : 'Скопируйте текст вручную')}>Скопировать запрос</button>
+                          </details>}
+                        </div>)}
+                      </div>}
+                      {order.shipment && <div style={{background: '#172331', padding: 12, borderRadius: 10,
+                        lineHeight: 1.55, overflowWrap: 'anywhere', marginTop: 10}}>
+                        <b>Доставка · {order.shipment.method}</b>
+                        {order.shipment.city && <div>{order.shipment.city} · {order.shipment.address}</div>}
+                        {order.shipment.recipient && <div>Получатель · {order.shipment.recipient} · {order.shipment.recipient_phone}</div>}
+                        {order.shipment.reference && <div>Заказ партнёра · {order.shipment.reference}</div>}
+                        <small>Стоимость доставки в сумму не входит</small>
+                      </div>}
+                      {!order.items?.[0]?.supplier_request && order.supplier_message && (
                         <div style={{
                           marginTop: 10, background: 'rgba(0,0,0,0.4)', border: '1px solid rgba(255,255,255,0.1)',
                           borderRadius: 10, padding: 10
@@ -973,7 +1004,7 @@ export const ArticlesPage: React.FC = () => {
               ['1', 'Пост публикуется в твой канал с кнопкой «🛒 Заказать (ART-0001)»', '#e63946'],
               ['2', 'Покупатель нажимает кнопку и попадает в твоего бота', '#f4a623'],
               ['3', 'Бот уточняет формат покупки — розница, опт или дропшиппинг', '#10b981'],
-              ['4', 'Покупатель указывает количество, размер, цвет и контакты, затем подтверждает заявку', '#7c3aed'],
+              ['4', 'Покупатель собирает корзину /cart, выбирает доставку и подтверждает заявку. Для дропа заполняет данные получателя', '#7c3aed'],
               ['5', 'Заявка появляется в заказах. Покупатель может проверить статус командой /orders', '#3b82f6'],
             ].map(([num, text, color]) => (
               <div key={num} style={{ display: 'flex', gap: 12, marginBottom: 12, alignItems: 'flex-start' }}>

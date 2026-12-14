@@ -120,7 +120,8 @@ from threading import RLock, Thread
 from uuid import uuid4
 from time import monotonic
 from functools import wraps
-from core.checkout import MODES, STATUSES, details, quote, save_request, show_price, sizes
+from core.checkout import (DELIVERY, MODES, STATUSES, check_group, details, line_from,
+                           quote, read_cart, save_request, set_cart, show_price, sizes, summary)
 from core.pin_auth import normalize_phone
 import re
 
@@ -156,14 +157,23 @@ def private(handler):
 def prompt(chat, state, step, text, buttons=()):
     token = token_hex(6)
     options = dict(buttons)
-    if step != "mode":
+    if "items" in state and step != "cart":
+        options["cart"] = "Вернуться в корзину"
+    elif step not in ("mode", "cart"):
         options["restart"] = "↩️ Изменить заказ"
-    options["cancel"] = "Отменить"
+    options["cancel"] = "Закрыть" if step == "cart" else "Отменить оформление"
     kb = types.InlineKeyboardMarkup(row_width=3 if step == "size" else 1)
     kb.add(*(types.InlineKeyboardButton(label, callback_data=f"{token}:{action}")
              for action, label in options.items()))
     state.update(step=step, token=token, choices=list(options), expires=monotonic() + 1800)
     user_state[chat] = state
+    # Split a long basket at line boundaries, keeping the controls on the last message.
+    while len(text.encode("utf-16-le")) > 8000:
+        split = text.rfind("\n", 1, 1900)
+        if split < 1:
+            break
+        bot.send_message(chat, text[:split])
+        text = text[split + 1:]
     bot.send_message(chat, text, reply_markup=kb)
 
 
@@ -176,7 +186,15 @@ def begin(chat, raw, photos=True):
     if photos:
         send_photos(chat, art)
     state = dict(id=art.id, request_id=str(uuid4()), article_code=art.article_code,
-                 title=art.title.strip("* "), product_type=art.product_type)
+                 title=art.title.strip("* "), product_type=art.product_type, currency=art.currency or "₽",
+                 owner=art.supplier_owner, channel=art.target_channel)
+    with get_session() as session:
+        items = read_cart(session, cart_key(chat))
+    if items:
+        mode = items[0]["mode"]
+        return prompt(chat, state, "mode", f"<b>{escape(state['title'])}</b>\nВ корзине · {MODES[mode]}. "
+                      "Для смены формата оформите или очистите текущую корзину.",
+                      [(mode, "Добавить · " + MODES[mode]), ("cart", "Открыть корзину")])
     prompt(chat, state, "mode", f"<b>{escape(state['title'])}</b>\n{escape(art.article_code)}\n\n"
            "Как хотите купить?\n\nРозница — для себя.\nОпт — партия для магазина.\n"
            "Дропшиппинг — отправка вашему клиенту по согласованию.",
@@ -220,28 +238,43 @@ def send_photos(chat, art):
             break
 
 
-@bot.message_handler(commands=["start", "cancel", "orders", "help"])
+@bot.message_handler(commands=["start", "cancel", "orders", "drop", "help", "cart"])
 @private
 def command(message, chat):
     cmd, *args = message.text.split()
     cmd = cmd.split("@")[0]
-    if cmd == "/orders":
+    if cmd == "/cart":
+        return show_cart(chat)
+    if cmd in ("/orders", "/drop"):
+        query = select(Order).where(Order.customer_telegram_id == str(chat))
+        if cmd == "/drop":
+            query = query.where(Order.purchase_mode == "drop")
+            if args:
+                query = query.where(Order.shipment["reference"].as_string() == " ".join(args))
+        lines = []
         with get_session() as session:
-            orders = session.scalars(select(Order).where(Order.customer_telegram_id == str(chat))
-                                     .order_by(Order.created_at.desc()).limit(5)).all()
-            lines = [f"#{o.id[-6:].upper()} · {escape(o.article_code)} · {o.quantity or 1} шт.\n"
-                     f"{STATUSES.get(o.status, 'Уточняется')}" for o in orders]
+            for order in session.scalars(query.order_by(Order.created_at.desc()).limit(5)):
+                label = order.article_code if not order.items or len(order.items) == 1 else f"{len(order.items)} поз."
+                reference = (order.shipment or {}).get("reference")
+                if reference:
+                    label += " · " + reference
+                lines.append(f"#{order.id[-6:].upper()} · {escape(label)} · {order.quantity or 1} шт.\n"
+                             f"{STATUSES.get(order.status, 'Уточняется')}")
+        if cmd == "/drop":
+            lines.insert(0, "<b>Дропшиппинг</b>\nДля поиска укажите свой номер после /drop, например /drop REF-02.")
+            if len(lines) == 1:
+                lines.append("Дроп-заявок не найдено.")
         bot.send_message(chat, "\n\n".join(lines) or "У вас пока нет заявок.")
     elif cmd == "/cancel":
         user_state.pop(chat, None)
-        bot.send_message(chat, "Черновик закрыт. Уже отправленные заявки остаются в /orders.")
+        bot.send_message(chat, "Оформление закрыто. Товары сохранены в /cart. Мои заявки — /orders.")
     elif cmd == "/start" and args:
         begin(chat, args[0])
     else:
         if cmd == "/start":
             user_state.pop(chat, None)
         bot.send_message(chat, f"Нажмите «Заказать» под товаром в канале или введите артикул, "
-                         f"например {escape(ARTICLE_PREFIX)}-0001.\n/orders — мои заявки\n/cancel — закрыть черновик")
+                         f"например {escape(ARTICLE_PREFIX)}-0001.\n/cart — корзина\n/orders — мои заявки\n/drop — мои дроп-заказы\n/cancel — закрыть черновик")
 
 
 def select_size(chat, state, art):
@@ -258,10 +291,87 @@ def ask_color(chat, state):
     prompt(chat, state, "color", "Напишите цвет или выберите вариант ниже.", [("photo", "Как на фото")])
 
 
+def cart_key(chat):
+    return f"{cfg.id}:{chat}"
+
+
+def show_cart(chat, note=""):
+    with get_session() as session:
+        items = read_cart(session, cart_key(chat))
+    if not items:
+        user_state.pop(chat, None)
+        return bot.send_message(chat, "Корзина пуста. Выберите товар в канале или пришлите артикул.")
+    buttons = [("checkout", "Оформить заявку"), ("add", "Добавить товар")]
+    buttons += [(f"edit{i}", f"{i+1} · {x['article_code']} · изменить") for i, x in enumerate(items)]
+    buttons.append(("clear", "Очистить корзину"))
+    prompt(chat, {"items": items, "cart_key": cart_key(chat), "mode": items[0]["mode"]},
+           "cart", escape(note) + "\n🛍 <b>Корзина</b>\n" + summary(items, PUBLIC_PARTNERS), buttons)
+
+
+def put(chat, state):
+    with get_session() as session:
+        items = read_cart(session, cart_key(chat)) + [line_from(state)]
+        try:
+            check_group(items)
+        except ValueError as exc:
+            return show_cart(chat, str(exc))
+        set_cart(session, cart_key(chat), items)
+    show_cart(chat)
+
+
+def delivery(chat, state):
+    prompt(chat, state, "delivery", "Как передать заказ? Способ, стоимость и срок согласуем после заявки.",
+           DELIVERY.items())
+
+
+def confirm_details(chat, state):
+    if state["mode"] == "drop":
+        prompt(chat, state, "recipient", "Укажите имя получателя посылки. Передавайте данные клиента только с его разрешения.")
+    else:
+        delivery(chat, state)
+
+
+def cart_action(chat, state, action):
+    if action == "cart":
+        return show_cart(chat)
+    if action == "add":
+        user_state.pop(chat, None)
+        return bot.send_message(chat, "Откройте ещё один товар в канале или пришлите артикул. Вернуться — /cart.")
+    if action == "checkout":
+        state["request_id"] = str(uuid4())
+        return prompt(chat, state, "name", "Как к вам обращаться?" if state["mode"] != "drop"
+                      else "Укажите ваше имя как партнёра. Данные получателя спросим отдельно.")
+    if action.startswith("edit"):
+        state["index"] = int(action[4:])
+        return prompt(chat, state, "edit", "Введите новое количество или удалите позицию.",
+                      [("remove", "Удалить позицию")])
+    if action == "clear":
+        return prompt(chat, state, "clear", "Удалить все товары из корзины?", [("erase", "Да, удалить всё")])
+    if action in ("erase", "remove"):
+        items = list(state["items"])
+        if action == "remove":
+            del items[state["index"]]
+        else:
+            items.clear()
+        with get_session() as session:
+            set_cart(session, state["cart_key"], items)
+        return show_cart(chat)
+    if action in DELIVERY:
+        state["method"] = action
+        if action == "later":
+            return review(chat, state)
+        return prompt(chat, state, "city", "Укажите город или населённый пункт.")
+    if action == "no_ref":
+        return delivery(chat, state)
+    if action == "shipping":
+        return delivery(chat, state)
+
+
 def review(chat, state):
-    prompt(chat, state, "review", "<b>Проверьте заявку</b>\n\n" + details(state) + "\n\n" +
-           show_price(state, PUBLIC_PARTNERS) + "\nЭто заявка без оплаты. Наличие и доставку уточним.",
-           [("submit", "Отправить заявку")])
+    prompt(chat, state, "review", "<b>Проверьте заявку</b>\n\n" + summary(state["items"], PUBLIC_PARTNERS) +
+           "\n\n" + details(state) + "\n\nЗаявка без оплаты. Наличие и доставку уточним.",
+           [("submit", "Отправить заявку"), ("shipping", "Изменить доставку"),
+            ("contacts", "Ввести контакты заново")])
 
 
 def submit(chat, state, user):
@@ -280,9 +390,13 @@ def submit(chat, state, user):
     if MANAGER_CHAT_ID:
         handle = "@" + escape(user.username) if user.username else str(user.id)
         try:
-            bot.send_message(MANAGER_CHAT_ID, f"<b>Новая заявка #{number}</b>\n{details(state)}\n"
-                             f"Telegram · {handle}\n{show_price(state, True)}\n\n"
-                             f"Проверить наличие у поставщика\n<code>{escape(supplier)}</code>")
+            listing = summary(state["items"], True)
+            if len(listing.encode("utf-16-le")) > 5000:
+                listing = f'{MODES[state["mode"]]} · {len(state["items"])} поз. · Состав в разделе «Заказы»'
+            bot.send_message(MANAGER_CHAT_ID, f"<b>Новая заявка #{number}</b>\n{listing}\n"
+                             f"{details(state)}\nTelegram · {handle}")
+            if len(state["items"]) == 1:
+                bot.send_message(MANAGER_CHAT_ID, f"Запрос поставщику · #{number}\n<code>{escape(supplier)}</code>")
         except Exception:
             logger.warning("Notification failed for order %s", number)
     bot.send_message(chat, f"Заявка <b>#{number}</b> получена. Проверить статус — /orders.")
@@ -302,7 +416,11 @@ def button(call, chat):
         logger.info("Callback acknowledgement expired")
     if action == "cancel":
         user_state.pop(chat, None)
-        bot.send_message(chat, "Заявка отменена.")
+        bot.send_message(chat, "Оформление закрыто. Вернуться к товарам — /cart.")
+    elif action == "contacts":
+        return cart_action(chat, {k: state[k] for k in ("cart_key", "items", "mode")}, "checkout")
+    elif action == "cart" or ("items" in state and action != "submit"):
+        return cart_action(chat, state, action)
     elif action == "restart":
         begin(chat, state["article_code"], False)
     elif action in MODES:
@@ -335,15 +453,27 @@ def button(call, chat):
 
 def advance(chat, state, text):
     step = state["step"]
-    if not text or len(text) > 100 or "\n" in text:
+    if not text or len(text) > (240 if step == "address" else 100) or "\n" in text:
         return bot.send_message(chat, "Введите короткий ответ одной строкой.")
-    if step == "qty":
+    if step in ("qty", "edit"):
         if not re.fullmatch("[1-9][0-9]{0,3}", text):
             return bot.send_message(chat, "Укажите целое количество от 1 до 9999.")
+        quantity = int(text)
+        if step == "edit":
+            items = list(state["items"])
+            line = items[state["index"]].copy()
+            art = get_article(line["article_code"])
+            if not art or not art.is_active or art.id != line["id"]:
+                return show_cart(chat, "Позиция недоступна. Удалите её из корзины.")
+            unit, total = quote(art, line["mode"], quantity)
+            line.update(quantity=quantity, unit=unit, total=total)
+            items[state["index"]] = line
+            with get_session() as session:
+                set_cart(session, state["cart_key"], items)
+            return show_cart(chat)
         art = get_article(state["article_code"])
         if not art or not art.is_active:
             return begin(chat, state["article_code"], False)
-        quantity = int(text)
         unit, total = quote(art, state["mode"], quantity)
         state.update(unit=unit, total=total, quantity=quantity)
         select_size(chat, state, art)
@@ -360,19 +490,44 @@ def advance(chat, state, text):
         ask_color(chat, state)
     elif step == "color":
         state["color"] = text
-        prompt(chat, state, "name", "Как к вам обращаться?")
+        put(chat, state)
     elif step == "name":
         if len(text) < 2:
             return bot.send_message(chat, "Напишите имя полностью.")
         state["name"] = text
         prompt(chat, state, "phone", "Укажите ваш номер телефона с кодом страны для связи по заявке.")
-    elif step == "phone":
+    elif step in ("phone", "recipient_phone"):
         try:
             digits = normalize_phone(text)
         except ValueError:
             return bot.send_message(chat, "Проверьте номер. Пример — +7 900 123-45-67.")
-        state["phone"] = "+" + digits if text.startswith("+") else digits
+        state[step] = "+" + digits if text.startswith("+") else digits
+        if step == "phone":
+            confirm_details(chat, state)
+        else:
+            prompt(chat, state, "reference", "Ваш номер заказа для сверки (без данных клиента) или пропустите.",
+                   [("no_ref", "Пропустить")])
+    elif step == "recipient":
+        if len(text) < 2:
+            return bot.send_message(chat, "Укажите имя получателя.")
+        state["recipient"] = text
+        prompt(chat, state, "recipient_phone", "Номер телефона получателя с кодом страны для доставки.")
+    elif step == "reference":
+        state["reference"] = text
+        delivery(chat, state)
+    elif step == "city":
+        if len(text) < 2:
+            return bot.send_message(chat, "Укажите населённый пункт.")
+        state["city"] = text
+        prompt(chat, state, "address", "Служба доставки и адрес пункта выдачи." if state["method"] == "pickup"
+               else "Укажите улицу, дом и квартиру или офис.")
+    elif step == "address":
+        if len(text) < 4:
+            return bot.send_message(chat, "Уточните адрес.")
+        state["address"] = text
         review(chat, state)
+    elif step == "cart":
+        begin(chat, text)
     else:
         bot.send_message(chat, "Выберите действие под последним сообщением.")
 

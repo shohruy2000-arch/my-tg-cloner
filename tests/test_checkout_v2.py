@@ -9,7 +9,7 @@ from PIL import Image, ImageDraw
 from sqlalchemy import create_engine, select, text, inspect
 from sqlalchemy.orm import Session
 
-from database.models import Base, ArticleItem, Order, OrderBotConfig
+from database.models import Base, ArticleItem, Order, OrderBotConfig, StoreCart
 from database.migrations import upgrade_auth_orders
 from core.checkout import quote
 from core.supplier_matches import image_keys, compare
@@ -58,16 +58,32 @@ class Bot(unittest.TestCase):
     def state(self):
         return self.bot["user_state"][18]
 
-    def draft(self, mode):
+    def first(self, mode):
         self.click(mode)
         self.send("3")
         self.click("s0")
         self.send("Бордовый")
+        self.assertEqual(self.state()["step"], "cart")
+
+    def checkout(self, mode, method="later"):
+        self.click("checkout")
         self.send("Анна <А>")
         self.send("+7 900 000 00 00")
+        if mode == "drop":
+            self.send("Мария")
+            self.send("+7 900 000 00 22")
+            self.send("REF-02")
+        self.click(method)
+        if method != "later":
+            self.send("Москва")
+            self.send("Примерная улица 15")
         self.assertEqual(self.state()["step"], "review")
         self.assertIn("&lt;А&gt;", self.api.send_message.call_args.args[1])
         self.assertFalse(self.orders())
+
+    def draft(self, mode):
+        self.first(mode)
+        self.checkout(mode)
 
     def orders(self):
         with Session(self.engine) as s:
@@ -89,7 +105,7 @@ class Bot(unittest.TestCase):
         self.click("submit")
         order, = self.orders()
         self.assertEqual((order.price_at_order, order.order_total), ("4180 ₽", "12540 ₽"))
-        self.assertIn("12540 ₽", self.api.send_message.call_args_list[-2].args[1])
+        self.assertIn("12540 ₽", self.api.send_message.call_args_list[-3].args[1])
 
     def test_drop(self):
         self.draft("drop")
@@ -128,10 +144,11 @@ class Bot(unittest.TestCase):
         self.click("measure")
         self.send("165/58")
         self.click("photo")
+        self.click("checkout")
         self.send("Анна")
         self.send("000")
         self.assertEqual(self.state()["step"], "phone")
-        self.click("restart")
+        self.click("cart")
         self.assertNotIn("phone", self.state())
         self.click("cancel")
         self.assertFalse(self.orders())
@@ -143,6 +160,110 @@ class Bot(unittest.TestCase):
         self.msg.chat.id = self.msg.from_user.id = 19
         self.bot["command"](self.msg)
         self.assertNotIn("ART-0323", self.api.send_message.call_args.args[1])
+
+    def cart(self):
+        self.msg.text = "/cart"
+        self.bot["command"](self.msg)
+
+    def add_second(self, mode, currency="₽"):
+        with Session(self.engine) as s:
+            second = item("ART-5", "beta")
+            second.source_msg_id = None
+            second.currency = currency
+            s.add(second)
+            s.commit()
+        self.msg.text = "/start ART-5"
+        self.bot["command"](self.msg)
+        self.assertNotIn("wholesale", self.state()["choices"])
+        self.click(mode)
+        self.click("one")
+        self.click("s0")
+        self.send("Белый")
+
+    def test_multiple_and_recipient(self):
+        self.first("drop")
+        self.add_second("drop")
+        self.assertEqual(len(self.state()["items"]), 2)
+        self.checkout("drop", "courier")
+        self.assertNotIn("19760", self.api.send_message.call_args.args[1])
+        self.click("submit")
+        order, = self.orders()
+        self.assertEqual((order.order_total, order.quantity), ("19760 ₽", 4))
+        self.assertEqual(order.shipment["recipient"], "Мария")
+        self.assertNotEqual(order.shipment["recipient_phone"], order.customer_phone)
+        self.assertEqual(order.shipment["reference"], "REF-02")
+        self.assertEqual(order.shipment["city"], "Москва")
+        self.assertEqual(len(order.items), 2)
+        self.assertEqual(order.items[1]["source"], "beta")
+        self.assertNotIn("Мария", order.items[1]["supplier_request"])
+        self.msg.text = "/drop REF-02"
+        self.bot["command"](self.msg)
+        self.assertIn(order.id[-6:].upper(), self.api.send_message.call_args.args[1])
+        self.msg.chat.id = self.msg.from_user.id = 22
+        self.bot["command"](self.msg)
+        self.assertNotIn(order.id[-6:].upper(), self.api.send_message.call_args.args[1])
+        for word in ("REF-02", "Примерная", "Мария", "Анна", "7900"):
+            self.assertNotIn(word, order.supplier_message)
+        with Session(self.engine) as s:
+            self.assertFalse(s.scalar(select(StoreCart)))
+            self.assertEqual(list(s.scalars(select(ArticleItem.orders_count))), [1, 1])
+
+    def test_cart_restore_edit_remove(self):
+        self.first("retail")
+        self.add_second("retail")
+        self.bot["user_state"].clear()
+        self.cart()
+        self.assertEqual(len(self.state()["items"]), 2)
+        self.click("edit0")
+        self.send("2")
+        self.click("edit1")
+        self.click("remove")
+        self.checkout("retail", "pickup")
+        self.click("submit")
+        order, = self.orders()
+        self.assertEqual(order.order_total, "11400 ₽")
+        self.assertEqual(order.shipment["method"], "Пункт выдачи")
+        self.assertNotIn("recipient", order.shipment)
+
+    def test_cart_conflict_is_atomic(self):
+        self.first("retail")
+        self.add_second("retail")
+        self.checkout("retail")
+        with Session(self.engine) as s:
+            s.scalar(select(ArticleItem).where(ArticleItem.article_code == "ART-5")).price = "1 ₽"
+            s.commit()
+        self.click("submit")
+        self.assertFalse(self.orders())
+        self.cart()
+        self.assertEqual(len(self.state()["items"]), 2)
+        with Session(self.engine) as s:
+            self.assertEqual(list(s.scalars(select(ArticleItem.orders_count))), [0, 0])
+
+    def test_separate_carts(self):
+        self.first("retail")
+        self.msg.chat.id = self.msg.from_user.id = 22
+        self.cart()
+        self.assertIn("пуста", self.api.send_message.call_args.args[1])
+        self.msg.chat.id = self.msg.from_user.id = 18
+        self.cart()
+        self.click("clear")
+        self.click("erase")
+        self.assertFalse(self.bot["user_state"])
+
+    def test_mixed_currency(self):
+        self.first("retail")
+        self.add_second("retail", "$")
+        self.assertEqual(len(self.state()["items"]), 1)
+
+    def test_delivery_change(self):
+        self.first("drop")
+        self.checkout("drop", "pickup")
+        self.click("shipping")
+        self.click("later")
+        self.click("submit")
+        order, = self.orders()
+        self.assertNotIn("city", order.shipment)
+        self.assertEqual(order.shipment["method"], "Согласовать позже")
 
     def test_missing_partner_price(self):
         art = item()
