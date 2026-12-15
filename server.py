@@ -46,7 +46,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, ValidationError
 from core.product_pricing import PriceSettings, prices as calc_prices, base_price
 from core.supplier_matches import image_keys, compare as compare_suppliers
-from core.store_cards import INSTRUCTION, category as card_category, description, render as render_card
+from core.store_cards import category as card_category
+from core.store_rewrite import UnsafeCard, prepare_card, source_body, checked_card
 from sqlalchemy import select, and_, func, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -63,7 +64,7 @@ from core import recovery
 from database.session import async_session as recovery_db
 from database.session import init_db, get_db, get_system_user_id
 from database.models import Project, Donor, ProjectDonor, Post, User, ArticleItem, OrderBotConfig, Order, ParsedPostItem
-from core.ai_rewriter import call_gemini_with_retry, AIRewriteError
+from core.ai_rewriter import call_gemini_with_retry, AIRewriteError, AIQuotaError
 from core.auth import get_current_user, create_access_token, COOKIE_NAME, COOKIE_MAX_AGE
 from core.pin_auth import normalize_phone, validate_pin, hash_pin, verify_pin
 
@@ -792,7 +793,6 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict, job=None):
                     manager.add_log(f"Товар #{i + 1}", raw_text, "skipped",
                                     {"id": msg_id, "donor": donor_clean, "detail": "Цена отсутствует или неоднозначна"})
                     continue
-                clean_input = description(clean_input, p_req.card)
             processed_text = clean_input
 
             if job and job.prepared:
@@ -808,32 +808,23 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict, job=None):
                 )
 
                 if module == "store":
-                    price_instr = INSTRUCTION
-                    base_p = custom_prompt or "Создай привлекательный продающий пост для нашего Telegram-магазина. Сделай текст структурированным, добавь эмодзи."
-                    full_prompt = f"{base_p}\n\n{anti_donor_rules}\n\n{price_instr}"
+                    try:
+                        processed_text = await prepare_card(raw_text, p_req, calculated,
+                                                            store_editor(custom_prompt, user))
+                    except UnsafeCard as exc:
+                        manager.add_log(f"Товар #{i + 1}", raw_text, "skipped",
+                                        {"id": msg_id, "donor": donor_clean, "detail": str(exc)})
+                        continue
                 else:
                     base_p = custom_prompt or "Перепиши этот пост для Telegram-канала. Сделай его ярким, вовлекающим и уникальным."
-                    full_prompt = f"{base_p}\n\n{anti_donor_rules}"
-
-                try:
-                    async with async_session() as db:
-                        rw_res = await ai_rewrite(
-                            RewriteRequest(
-                                text=clean_input,
-                                prompt=full_prompt,
-                                mode="product" if module == "store" else "news"
-                            ),
-                            db,
-                            user
-                        )
-                        if rw_res and rw_res.get("rewritten_text"):
-                            processed_text = sanitize_donor_text(rw_res["rewritten_text"], allowed_bot=bot_username)
-                except Exception as ai_err:
-                    logger.warning(f"[AutonomousWorker] AI rewrite fallback for post {msg_id}: {ai_err}")
-                    processed_text = clean_input
-
-                if p_req:
-                    processed_text = render_card(processed_text, raw_text, p_req, calculated)
+                    try:
+                        async with async_session() as db:
+                            rw_res = await ai_rewrite(RewriteRequest(
+                                text=clean_input, prompt=f"{base_p}\n\n{anti_donor_rules}", mode="news"), db, user)
+                            if rw_res and rw_res.get("rewritten_text"):
+                                processed_text = sanitize_donor_text(rw_res["rewritten_text"], allowed_bot=bot_username)
+                    except Exception as ai_err:
+                        logger.warning(f"[AutonomousWorker] AI rewrite fallback for post {msg_id}: {type(ai_err).__name__}")
 
                 if manager.get_state()["should_stop"]:
                     break
@@ -1066,7 +1057,11 @@ async def store_preview(req: StorePreview, current_user: User = Depends(get_curr
     amounts = calc_prices(req.source, req)
     if not amounts:
         return {"error": "Цена отсутствует или неоднозначна. Публикация будет пропущена."}
-    return {"text": render_card(req.body or req.source, req.source, req, amounts),
+    try:
+        text = checked_card(source_body(req.source, req.card), req.source, req, amounts, req.body)
+    except UnsafeCard as exc:
+        return {"error": str(exc)}
+    return {"text": text,
             "base": base_price(req.source, req.currency), "prices": amounts}
 
 
@@ -1929,6 +1924,8 @@ async def ai_rewrite(
         clean_rewritten = sanitize_donor_text(rewritten)
         return {"rewritten_text": clean_rewritten, "tokens_used": tokens_used}
 
+    except AIQuotaError:
+        raise HTTPException(status_code=429, detail="Лимит запросов AI исчерпан", headers={"Retry-After": "60"})
     except AIRewriteError as e:
         logger.error(f"AI rewrite error after retries: {e}")
         raise HTTPException(status_code=503, detail=f"AI сервис временно недоступен: {e}")
@@ -1992,6 +1989,8 @@ async def test_own_ai_key(
             api_key=api_key,
         )
         return {"status": "ok", "message": "✅ Ключ работает!", "provider": provider}
+    except AIQuotaError:
+        raise HTTPException(status_code=429, detail="Лимит запросов AI исчерпан", headers={"Retry-After": "60"})
     except AIRewriteError as e:
         logger.error(f"test_own_ai_key failed: {e}")
         raise HTTPException(status_code=429, detail=f"Ошибка проверки ключа: {e}")
@@ -3630,25 +3629,31 @@ async def fetch_product_parser_posts(donor, limit, user):
     return await batch_fetch(FetchRequest(channel=donor, limit=limit), user, None)
 
 
+def store_editor(prompt, user):
+    async def edit(title, rule):
+        from database.session import async_session
+        async with async_session() as db:
+            return await ai_rewrite(RewriteRequest(text=title, prompt=f"{prompt or ''}\n\n{rule}",
+                                                   mode="product"), db, user)
+    return edit
+
+
 async def prepare_product_parser_post(req, post, donor, user):
     from core.donor_sanitizer import sanitize_donor_text
     from core.product_pricing import prices
     from database.session import async_session
     calculated = prices(post["text"], req) if req.module == "store" else {}
-    original = sanitize_donor_text(post["text"])
     if req.module == "store":
         if not calculated:
-            raise ValueError("Цена отсутствует или неоднозначна")
-        original = description(original, req.card)
-    text = original
-    if req.prompt.strip() and original:
-        async with async_session() as db:
-            result = await ai_rewrite(RewriteRequest(text=original, prompt=req.prompt +
-                                      ("\n" + INSTRUCTION if calculated else ""),
-                                      mode="product" if req.module == "store" else "news"), db, user)
-            text = result["rewritten_text"]
-    if calculated:
-        text = render_card(text, post["text"], req, calculated)
+            raise UnsafeCard("Цена отсутствует или неоднозначна")
+        editor = store_editor(req.prompt, user) if req.prompt.strip() else None
+        text = await prepare_card(post["text"], req, calculated, editor)
+    else:
+        text = sanitize_donor_text(post["text"])
+        if req.prompt.strip() and text:
+            async with async_session() as db:
+                result = await ai_rewrite(RewriteRequest(text=text, prompt=req.prompt, mode="news"), db, user)
+                text = result["rewritten_text"]
     article_id = None
     if req.module == "store" and req.create_articles:
         async with async_session() as db:

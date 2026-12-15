@@ -11,6 +11,8 @@ core/ai_rewriter.py
 """
 
 import asyncio
+import hashlib
+import time
 import logging
 import os
 import httpx
@@ -33,9 +35,16 @@ AI_HTTP_TIMEOUT = httpx.Timeout(timeout=30.0, connect=5.0)
 
 import re
 
+_cooldowns = {}
+
+
 class AIRewriteError(Exception):
     """Исключение при неисправимой ошибке AI рерайта."""
     pass
+
+
+class AIQuotaError(AIRewriteError):
+    """The provider rejected this credential on quota grounds."""
 
 
 def clean_ai_commentary(text: str) -> str:
@@ -93,17 +102,17 @@ async def _call_openai_compatible_api(
     async with httpx.AsyncClient(timeout=AI_HTTP_TIMEOUT) as client:
         resp = await client.post(endpoint, json=payload, headers=headers)
         if resp.status_code != 200:
-            logger.error(f"[AI Queue] API error {resp.status_code}: {resp.text[:300]}")
-            raise AIRewriteError(f"API Error HTTP {resp.status_code}: {resp.text[:200]}")
+            logger.warning("AI HTTP %s", resp.status_code)
+            raise AIRewriteError(f"API Error HTTP {resp.status_code}")
         
         data = resp.json()
         try:
             msg = data["choices"][0]["message"]
-            rewritten = msg.get("content") or msg.get("reasoning_content") or ""
+            rewritten = msg.get("content") or ""
             tokens_used = data.get("usage", {}).get("total_tokens", 0)
             return rewritten, tokens_used
         except (KeyError, IndexError, TypeError) as e:
-            raise AIRewriteError(f"Invalid API response structure: {data}") from e
+            raise AIRewriteError("Invalid API response structure") from e
 
 
 async def _call_gemini_native(
@@ -111,6 +120,7 @@ async def _call_gemini_native(
     text: str,
     prompt: str,
     system_prompt: Optional[str] = None,
+    attempt: int = 1,
 ) -> Tuple[str, int]:
     """Нативный вызов Google Gemini API с поддержкой актуальных моделей 3.6/3.5."""
     import google.generativeai as genai
@@ -119,39 +129,30 @@ async def _call_gemini_native(
     full_prompt = f"{prompt}\n\nТекст для обработки:\n{text}"
 
     gemini_models = ["gemini-3.6-flash", "gemini-3.5-flash", "gemini-flash-latest"]
-    last_err = None
+    m_name = gemini_models[(attempt - 1) % len(gemini_models)]
+    model = genai.GenerativeModel(
+        model_name=m_name,
+        system_instruction=system_prompt or "Ты профессиональный SMM-менеджер.",
+        generation_config=genai.GenerationConfig(
+            temperature=0.85,
+            max_output_tokens=2048,
+        ),
+    )
 
-    for m_name in gemini_models:
-        try:
-            model = genai.GenerativeModel(
-                model_name=m_name,
-                system_instruction=system_prompt or "Ты профессиональный SMM-менеджер.",
-                generation_config=genai.GenerationConfig(
-                    temperature=0.85,
-                    max_output_tokens=2048,
-                ),
-            )
+    loop = asyncio.get_running_loop()
+    response = await asyncio.wait_for(
+        loop.run_in_executor(None, lambda: model.generate_content(full_prompt)),
+        timeout=12.0
+    )
 
-            loop = asyncio.get_running_loop()
-            response = await asyncio.wait_for(
-                loop.run_in_executor(None, lambda: model.generate_content(full_prompt)),
-                timeout=12.0
-            )
+    rewritten = response.text or ""
+    tokens_used = 0
+    try:
+        tokens_used = response.usage_metadata.total_token_count
+    except Exception:
+        pass
 
-            rewritten = response.text or text
-            tokens_used = 0
-            try:
-                tokens_used = response.usage_metadata.total_token_count
-            except Exception:
-                pass
-
-            return rewritten, tokens_used
-        except Exception as e:
-            last_err = e
-            logger.warning(f"[Gemini Native] Model {m_name} failed: {e}")
-            continue
-
-    raise AIRewriteError(f"All Gemini native models failed: {last_err}")
+    return rewritten, tokens_used
 
 
 async def call_gemini_with_retry(
@@ -230,30 +231,32 @@ async def call_gemini_with_retry(
         resolved_key.startswith("gsk_")
     )
 
-    async with ai_semaphore:
-        max_attempts = len(RETRY_DELAYS) + 1
-        last_exception = None
+    key_id = hashlib.sha256(resolved_key.encode()).digest()
+    max_attempts = len(RETRY_DELAYS) + 1
 
-        if provider == "tooken":
-            candidate_models = [
-                tooken_model or "deepseek-v4.1-flash",
-                "deepseek-v4-flash",
-                "glm-5.3-flash"
-            ]
-        elif provider == "groq":
-            candidate_models = ["llama-3.3-70b-versatile", "mixtral-8x7b-32768"]
-        elif provider == "openrouter":
-            candidate_models = ["google/gemini-2.0-flash-exp:free", "meta-llama/llama-3.3-70b-instruct:free"]
-        else:
-            candidate_models = [
-                os.getenv("ZAPRO_MODEL", "gemini-3.6-flash"),
-                "gemini-3.6-flash",
-                "claude-haiku-4-5-20251001",
-                "gpt-4o-mini"
-            ]
+    if provider == "tooken":
+        candidate_models = [
+            tooken_model or "deepseek-v4.1-flash",
+            "deepseek-v4-flash",
+            "glm-5.3-flash"
+        ]
+    elif provider == "groq":
+        candidate_models = ["llama-3.3-70b-versatile", "mixtral-8x7b-32768"]
+    elif provider == "openrouter":
+        candidate_models = ["google/gemini-2.0-flash-exp:free", "meta-llama/llama-3.3-70b-instruct:free"]
+    else:
+        candidate_models = [
+            os.getenv("ZAPRO_MODEL", "gemini-3.6-flash"),
+            "gemini-3.6-flash",
+            "claude-haiku-4-5-20251001",
+            "gpt-4o-mini"
+        ]
 
-        for attempt in range(1, max_attempts + 1):
-            try:
+    for attempt in range(1, max_attempts + 1):
+        try:
+            async with ai_semaphore:
+                if _cooldowns.get(key_id, 0) > time.monotonic():
+                    raise AIQuotaError()
                 target_model = candidate_models[(attempt - 1) % len(candidate_models)]
                 logger.info(f"[AI Queue] Attempt {attempt}/{max_attempts} (provider: {provider}, model: {target_model})...")
 
@@ -272,21 +275,27 @@ async def call_gemini_with_retry(
                         text=text,
                         prompt=prompt,
                         system_prompt=system_prompt,
+                        attempt=attempt,
                     )
 
                 clean_text = clean_ai_commentary(rewritten)
+                if not clean_text or not clean_text.strip():
+                    raise AIRewriteError("Empty response")
                 logger.info(f"[AI Queue] Attempt {attempt}/{max_attempts} SUCCESS | tokens={tokens}")
                 return clean_text, tokens
 
-            except Exception as e:
-                last_exception = e
-                err_msg = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
-                logger.warning(f"[AI Queue] Attempt {attempt}/{max_attempts} failed: {err_msg}")
-
-                if attempt < max_attempts:
-                    delay = RETRY_DELAYS[attempt - 1]
-                    logger.info(f"Retrying in {delay}s...")
-                    await asyncio.sleep(delay)
-                else:
-                    logger.error(f"[AI Queue] All {max_attempts} attempts failed: {err_msg}")
-                    raise AIRewriteError(f"AI API Error after {max_attempts} attempts: {err_msg}") from e
+        except AIQuotaError:
+            raise
+        except Exception as exc:
+            reason = f"{type(exc).__name__}: {exc}"
+            if re.search(r"\b429\b|quota|resource.?exhausted|rate.?limit", reason, re.I):
+                now = time.monotonic()
+                for expired in [k for k, until in _cooldowns.items() if until <= now]:
+                    del _cooldowns[expired]
+                _cooldowns[key_id] = now + 60
+                raise AIQuotaError() from exc
+            if attempt >= max_attempts or re.search(r"HTTP 40[013]|API_KEY_INVALID|PermissionDenied", reason, re.I):
+                raise AIRewriteError(f"AI unavailable after {attempt} attempts ({type(exc).__name__})") from exc
+            # Wait outside the shared queue. Cancellation drops this retry, never replays delivery.
+            logger.warning("AI retry %s (%s)", attempt, type(exc).__name__)
+            await asyncio.sleep(RETRY_DELAYS[attempt - 1])

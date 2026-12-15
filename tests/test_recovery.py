@@ -15,7 +15,7 @@ from core import recovery
 from core.store_stream import unique_channels, delivery_key
 from core.task_manager import UserTaskManagers
 from core.product_pricing import prices, PriceSettings
-from core.store_cards import description
+from core.store_rewrite import prepare_card, UnsafeCard
 from database.models import Base, User, OrderBotConfig
 
 PAYLOAD = dict(module="store", donors=["@feed"], targets=["@a", "@b"], run_on_server=True,
@@ -116,6 +116,28 @@ class Restart(unittest.IsolatedAsyncioTestCase):
         await recovery.write(self.db,job,prepared=dict(text="Готовая карточка",article="ART-11"))
         await recovery.send_guarded(self.db,self.key,AsyncMock(return_value=NS(id=90)),"@a","text")
         await self.restart()
+        send = await self.resume_worker()
+        req = send.await_args.args[0]
+        self.assertEqual((req.destination,req.text,req.article_code),("@b","Готовая карточка","ART-11"))
+        job, = await self.restart()
+        self.assertEqual(job.pending,[])
+        self.assertIsNone(job.prepared)
+
+    async def test_worker_skips_broken_then_uses_safe_fallback(self):
+        job = await recovery.configure(self.db,"u",dict(PAYLOAD,targets=["@a"]))
+        await recovery.save_page(self.db, job, {"@feed":12}, [
+            ("@feed",dict(id=10,text="@donor\nЦена 1500 ₽")),
+            ("@feed",dict(id=11,text="Платье\nРазмер 42–48\nЦена 1300 ₽\nt.me/vendor"))])
+        await self.restart()
+        send = await self.resume_worker()
+        req = send.await_args.args[0]
+        self.assertEqual(req.msg_id,11)
+        self.assertIn("Размер 42–48",req.text)
+        self.assertNotIn("vendor",req.text)
+        job, = await self.restart()
+        self.assertEqual(job.pending,[])
+
+    async def resume_worker(self):
         tree = ast.parse((Path(__file__).resolve().parents[1]/"server.py").read_text(encoding="utf8"))
         functions = [node for node in tree.body if getattr(node,"name","") in
                      {"restore_store_jobs","_run_autonomous_batch_worker","clean_channel_identifier"}]
@@ -128,7 +150,8 @@ class Restart(unittest.IsolatedAsyncioTestCase):
                    BACKGROUND_BATCH_WORKERS=workers, logger=MagicMock(), User=User, OrderBotConfig=OrderBotConfig,
                    select=select, unique_channels=unique_channels, delivery_key=delivery_key,
                    user_clients=NS(get_client=AsyncMock()), PriceSettings=PriceSettings, follow=end,
-                   PUBLISHED_POST_KEYS=set(), calc_prices=prices, description=description,
+                   PUBLISHED_POST_KEYS=set(), calc_prices=prices, prepare_card=prepare_card, UnsafeCard=UnsafeCard,
+                   store_editor=lambda *_: AsyncMock(side_effect=TimeoutError()),
                    SendRequest=NS, batch_send=send)
         exec(compile(ast.Module(body=functions,type_ignores=[]),"server.py","exec"),env)
         with patch.dict(sys.modules,{"database.session": NS(async_session=self.db)}):
@@ -136,8 +159,4 @@ class Restart(unittest.IsolatedAsyncioTestCase):
             await workers["u"]
         env["logger"].error.assert_not_called()
         send.assert_awaited_once()
-        req = send.await_args.args[0]
-        self.assertEqual((req.destination,req.text,req.article_code),("@b","Готовая карточка","ART-11"))
-        job, = await self.restart()
-        self.assertEqual(job.pending,[])
-        self.assertIsNone(job.prepared)
+        return send

@@ -15,6 +15,7 @@ from sqlalchemy import select
 from core.auth import get_current_user
 from core.product_pricing import PriceSettings, prices
 from core.store_cards import category
+from core.store_rewrite import UnsafeCard
 from core.supplier_matches import image_keys
 from core import product_images as images
 from core.task_manager import task_managers
@@ -335,7 +336,12 @@ async def run(job_id, user_id, req, payload, models):
                 await update(job_id, logs=logs[:50])
                 continue
             # Text preparation must succeed before paid image edits.
-            text, article = await prepare_post(req, post, donor, user)
+            try:
+                text, article = await prepare_post(req, post, donor, user)
+            except UnsafeCard as exc:
+                logs.insert(0, {"text": f"Товар {post['id']}: {exc}", "status": "skipped"})
+                await update(job_id, logs=logs[:50])
+                continue
             fingerprints = await asyncio.to_thread(image_keys, data) if article else []
             manager.update_state({"status_message": f"Товар {index + 1}: генерация {len(data)} фото"})
             paths = await generate_album(job_id, user_id, data, models, {**payload, "caption": post["text"]}, req.quality,
