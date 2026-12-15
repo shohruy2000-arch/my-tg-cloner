@@ -264,6 +264,8 @@ class ArticleItem(Base):
     Хранит остатки, размеры, цены и привязку к боту заказов.
     """
     __tablename__ = "article_items"
+    supplier_owner = Column(String(36), nullable=True)
+    supplier_hashes = Column(JSON, nullable=True)
 
     id = Column(String(36), primary_key=True, default=_uuid)
     article_code = Column(String(50), unique=True, nullable=False)   # ART-0001, SHOE-0042 и т.д.
@@ -311,11 +313,23 @@ class OrderBotConfig(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
+class StoreCart(Base):
+    """Only selected products persist. Addresses and contacts stay in the draft until submit."""
+    __tablename__ = "store_carts"
+    key = Column(String(96), primary_key=True)
+    items = Column(JSON, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
 class Order(Base):
     """
     Заказ, поступивший через Telegram-бота.
     """
     __tablename__ = "orders"
+    items = Column(JSON, nullable=True)
+    shipment = Column(JSON, nullable=True)
+    purchase_mode = Column(String(16), nullable=True)
+    order_total = Column(String(100), nullable=True)
 
     id = Column(String(36), primary_key=True, default=_uuid)
     article_id = Column(String(36), ForeignKey("article_items.id", ondelete="CASCADE"), nullable=False)
@@ -362,3 +376,26 @@ class ParsedPostItem(Base):
 
 
 
+
+
+class StoreMonitor(Base):
+    """One recoverable server-side store job per account, single worker deployment."""
+    __tablename__ = "store_monitors"
+    owner = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    generation = Column(String(36), nullable=False)
+    settings = Column(JSON, nullable=False)
+    cursors = Column(JSON, nullable=False, default=dict)
+    pending = Column(JSON, nullable=False, default=list)
+    position = Column(Integer, nullable=False, default=0)
+    prepared = Column(JSON, nullable=True)
+
+
+class StoreDelivery(Base):
+    """A pending row means the remote outcome must be checked before resending."""
+    __tablename__ = "store_deliveries"
+    owner = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    target = Column(String(256), primary_key=True)
+    source = Column(String(256), primary_key=True)
+    source_id = Column(BigInteger, primary_key=True)
+    sent_id = Column(BigInteger, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)

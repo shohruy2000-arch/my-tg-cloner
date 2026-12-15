@@ -31,6 +31,8 @@ import sys
 import subprocess
 import shutil
 import uuid
+import tempfile
+from core.store_stream import channel_key, delivery_key, next_article_code, collect_posts, follow, new_posts, read_retry, snapshot, unique_channels
 import asyncio
 from contextlib import asynccontextmanager
 from typing import Optional, Literal, List
@@ -41,7 +43,11 @@ from fastapi import FastAPI, HTTPException, Depends, Response, Cookie, Request, 
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, ValidationError
+from core.product_pricing import PriceSettings, prices as calc_prices, base_price
+from core.supplier_matches import image_keys, compare as compare_suppliers
+from core.store_cards import category as card_category
+from core.store_rewrite import UnsafeCard, prepare_card, source_body, checked_card
 from sqlalchemy import select, and_, func, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -54,9 +60,11 @@ from telethon.errors import (
     FloodWaitError,
 )
 from telegram_service.client import tg_manager, user_clients
+from core import recovery
+from database.session import async_session as recovery_db
 from database.session import init_db, get_db, get_system_user_id
 from database.models import Project, Donor, ProjectDonor, Post, User, ArticleItem, OrderBotConfig, Order, ParsedPostItem
-from core.ai_rewriter import call_gemini_with_retry, AIRewriteError
+from core.ai_rewriter import call_gemini_with_retry, AIRewriteError, AIQuotaError
 from core.auth import get_current_user, create_access_token, COOKIE_NAME, COOKIE_MAX_AGE
 from core.pin_auth import normalize_phone, validate_pin, hash_pin, verify_pin
 
@@ -130,7 +138,16 @@ async def lifespan(app: FastAPI):
     except Exception as ob_err:
         logger.warning(f"Could not auto-start order bot: {ob_err}")
 
-    yield
+    if os.getenv("STORE_AUTO_RECOVERY", "true").lower() in ("1", "true", "yes"):
+        await restore_store_jobs()
+    try:
+        yield
+    finally:
+        # A server shutdown suspends jobs. Only an explicit stop deletes the checkpoint.
+        tasks = list(BACKGROUND_BATCH_WORKERS.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     if ORDER_BOT_PROCESS and ORDER_BOT_PROCESS.poll() is None:
         try:
@@ -590,7 +607,23 @@ from core.task_manager import task_managers
 BACKGROUND_BATCH_WORKERS: Dict[str, asyncio.Task] = {}
 
 
-async def _run_autonomous_batch_worker(user_id: str, payload: dict):
+async def restore_store_jobs():
+    for job in await recovery.recoverable(recovery_db):
+        uid = job.owner
+        if uid in BACKGROUND_BATCH_WORKERS:
+            continue
+        manager = task_managers.for_user(uid)
+        manager.start(module="store", targets=job.settings.get("targets", []))
+        for receipt in await recovery.unconfirmed(recovery_db, uid):
+            manager.add_log("Проверьте отправку", "", "error", {
+                "donor": receipt["source"], "id": receipt["id"],
+                "detail": f'{receipt["target"]}: нет подтверждения. Автоповтор отключён.'})
+        BACKGROUND_BATCH_WORKERS[uid] = asyncio.create_task(
+            _run_autonomous_batch_worker(uid, job.settings, job))
+        logger.info("Resuming store monitor for %s", uid)
+
+
+async def _run_autonomous_batch_worker(user_id: str, payload: dict, job=None):
     """
     Полностью автономный фоновый воркер парсинга на сервере.
     Работает независимо от браузера: можно закрыть вкладку, выйти с сайта или выключить телефон —
@@ -612,11 +645,6 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
     live_monitoring = bool(payload.get("live_monitoring", False))
 
     # Ценообразование для магазина
-    price_mode = payload.get("price_mode", "single")
-    single_markup = float(payload.get("single_markup", 30))
-    wholesale_markup = float(payload.get("wholesale_markup", 10))
-    drop_markup = float(payload.get("drop_markup", 20))
-    retail_markup = float(payload.get("retail_markup", 30))
     currency = payload.get("currency", "₽")
 
     # Медиа / AI HD Upscale & Очистка / Видео
@@ -633,7 +661,7 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
         from database.session import async_session
         async with async_session() as db:
             user = await db.get(User, user_id)
-            if not user:
+            if not user or not user.is_active:
                 manager.update_state({"is_running": False, "status_message": "❌ Пользователь не найден"})
                 return
 
@@ -641,6 +669,7 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
             manager.update_state({"is_running": False, "status_message": "❌ Не указаны доноры или целевые каналы"})
             return
 
+        donors, targets = unique_channels(donors), unique_channels(targets)
         donor_clean = donors[0]
         manager.update_state({
             "is_running": True,
@@ -653,23 +682,26 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
             "status_message": f"Загрузка {limit} постов из канала {donor_clean}...",
         })
 
-        # 1. Скачиваем историю постов донора
-        messages = await batch_fetch(FetchRequest(channel=donor_clean, limit=limit), user, None)
-        if manager.get_state()["should_stop"]:
-            return
-
-        if not messages:
-            manager.update_state({
-                "is_running": False,
-                "status_message": f"Канал {donor_clean} пуст или не удалось прочитать посты."
-            })
-            return
-
+        # Keep each post paired with its own donor for media, dedup and orders.
+        sources = list(dict.fromkeys(donors)) if module == "store" else [donor_clean]
+        messages, cursors = [], {}
+        store_live = module == "store" and live_monitoring
+        if store_live:
+            client = await user_clients.get_client(user)
+        if job and job.cursors:
+            cursors = dict(job.cursors)
+            messages = job.pending[job.position:]
+        else:
+            for source in sources:
+                if store_live:
+                    batch, cursors[source] = await snapshot(client, source, limit)
+                else:
+                    batch = await batch_fetch(FetchRequest(channel=source, limit=limit), user, None)
+                messages.extend((source, post) for post in batch)
+            if job:
+                await recovery.save_page(recovery_db, job, cursors, messages)
         total_msgs = len(messages)
-        manager.update_state({
-            "total": total_msgs,
-            "status_message": f"Найдено {total_msgs} постов. Публикация в {', '.join(targets)}..."
-        })
+        manager.update_state({"total": total_msgs})
 
         # Получаем username бота заказов
         bot_username = ""
@@ -684,26 +716,54 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
 
         # 2. Последовательный цикл по каждому посту (выполняется на сервере!)
         from core.donor_sanitizer import sanitize_donor_text
-        from core.product_pricing import prices as calc_prices
+        p_req = PriceSettings.model_validate(payload) if module == "store" else None
+        skipped_prices = 0
 
-        class _PriceReq:
-            pass
+        async def message_stream():
+            nonlocal total_msgs
+            for item in messages:
+                yield item
+                if job:
+                    await recovery.advance(recovery_db, job)
+            if not store_live:
+                return
+            # Reuse the store worker, including card settings, instead of creating
+            # a generic project that drops all markups after the first batch.
+            async def fetch_latest(channel, cursor):
+                posts, end = await new_posts(client, channel, cursor)
+                if job and end > cursor:
+                    await recovery.save_page(recovery_db, job, {**cursors, channel: end},
+                                             [(channel, post) for post in posts])
+                return posts, end
+            async for item in follow(sources, messages, fetch_latest, manager,
+                                     max(60, interval_seconds), cursors=cursors):
+                total_msgs += 1
+                manager.update_state({"total": total_msgs})
+                yield item
+                if job:
+                    await recovery.advance(recovery_db, job)
 
-        p_req = _PriceReq()
-        p_req.price_mode = price_mode
-        p_req.single_markup = single_markup
-        p_req.wholesale_markup = wholesale_markup
-        p_req.drop_markup = drop_markup
-        p_req.retail_markup = retail_markup
-        p_req.currency = currency
-
-        for i, msg in enumerate(messages):
+        i = -1
+        async for donor_clean, msg in message_stream():
             if manager.get_state()["should_stop"]:
                 break
-
+            i += 1
+            manager.update_state({"donor": donor_clean})
             raw_text = msg.get("text") or ""
             msg_id = msg.get("id")
             item_label = "Товар" if module == "store" else "Пост"
+
+            pending_targets = []
+            for target in targets:
+                key = delivery_key(user.id, target, donor_clean, msg_id)
+                status = "sent" if key in PUBLISHED_POST_KEYS else await recovery.delivery_state(recovery_db, key)
+                if status == "unknown":
+                    manager.add_log(item_label, raw_text, "error", {"id": msg_id, "donor": donor_clean,
+                                    "detail": f"{target}: нет подтверждения Telegram. Проверьте канал вручную."})
+                elif not status:
+                    pending_targets.append(target)
+            if not pending_targets:
+                continue
 
             # Фильтр рекламы
             if filter_ads and any(w in raw_text.lower() for w in ("реклама", "подпишись")):
@@ -711,7 +771,7 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
                     f"{item_label} #{i + 1}",
                     raw_text,
                     "skipped_ad",
-                    {"id": msg_id, "detail": "Пропущен (реклама)"}
+                    {"id": msg_id, "donor": donor_clean, "detail": "Пропущен (реклама)"}
                 )
                 continue
 
@@ -727,97 +787,86 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
             # Расчёт цен для интернет-магазина
             calculated = calc_prices(raw_text, p_req) if module == "store" else {}
             clean_input = sanitize_donor_text(raw_text, allowed_bot=bot_username)
+            if p_req:
+                if not calculated:
+                    skipped_prices += 1
+                    manager.add_log(f"Товар #{i + 1}", raw_text, "skipped",
+                                    {"id": msg_id, "donor": donor_clean, "detail": "Цена отсутствует или неоднозначна"})
+                    continue
             processed_text = clean_input
 
-            # Формируем промпт для AI рерайта
-            anti_donor_rules = (
-                "СТРОЖАЙШИЙ ЗАПРЕТ НА ДАННЫЕ И КОНТАКТЫ ДОНОРА:\n"
-                "1. Удали любые номера телефонов, ссылки, чужие аккаунты (@...) и контакты менеджеров.\n"
-                "2. Удали названия рынков, корпусов, линий и павильонов (Садовод, ТЯК, Люблино и т.д.).\n"
-                "3. Верни ТОЛЬКО готовый текст поста от первого лица нашего магазина без вступлений."
-            )
-
-            if module == "store":
-                if calculated:
-                    if price_mode == "single":
-                        price_instr = f"Удали все старые цены поставщика и напиши ТОЛЬКО одну цену:\n💰 Цена: {calculated.get('retail')} {currency}"
-                    elif price_mode == "opt_retail":
-                        price_instr = f"Замени старые цены на наш прайс:\n📦 Опт: {calculated.get('wholesale')} {currency}\n🏷️ Розница: {calculated.get('retail')} {currency}"
-                    else:
-                        price_instr = f"Замени старые цены на наш прайс:\n📦 Опт: {calculated.get('wholesale')} {currency}\n🤝 Дроп: {calculated.get('drop')} {currency}\n🏷️ Розница: {calculated.get('retail')} {currency}"
-                else:
-                    price_instr = "Сохрани характеристики товара (размеры, цвета, ткань)."
-
-                base_p = custom_prompt or "Создай привлекательный продающий пост для нашего Telegram-магазина. Сделай текст структурированным, добавь эмодзи."
-                full_prompt = f"{base_p}\n\n{anti_donor_rules}\n\n{price_instr}"
+            if job and job.prepared:
+                processed_text = job.prepared["text"]
+                article_code = job.prepared["article"]
             else:
-                base_p = custom_prompt or "Перепиши этот пост для Telegram-канала. Сделай его ярким, вовлекающим и уникальным."
-                full_prompt = f"{base_p}\n\n{anti_donor_rules}"
+                # Формируем промпт для AI рерайта
+                anti_donor_rules = (
+                    "СТРОЖАЙШИЙ ЗАПРЕТ НА ДАННЫЕ И КОНТАКТЫ ДОНОРА:\n"
+                    "1. Удали любые номера телефонов, ссылки, чужие аккаунты (@...) и контакты менеджеров.\n"
+                    "2. Удали названия рынков, корпусов, линий и павильонов (Садовод, ТЯК, Люблино и т.д.).\n"
+                    "3. Верни ТОЛЬКО готовый текст поста от первого лица нашего магазина без вступлений."
+                )
 
-            try:
-                async with async_session() as db:
-                    rw_res = await ai_rewrite(
-                        RewriteRequest(
-                            text=clean_input,
-                            prompt=full_prompt,
-                            mode="product" if module == "store" else "news"
-                        ),
-                        db,
-                        user
-                    )
-                    if rw_res and rw_res.get("rewritten_text"):
-                        processed_text = sanitize_donor_text(rw_res["rewritten_text"], allowed_bot=bot_username)
-            except Exception as ai_err:
-                logger.warning(f"[AutonomousWorker] AI rewrite fallback for post {msg_id}: {ai_err}")
-                processed_text = clean_input
-
-            # Гарантируем наличие рассчитанных цен в тексте магазина
-            if module == "store" and calculated and currency not in processed_text:
-                if price_mode == "single":
-                    processed_text += f"\n\n💰 Цена: {calculated.get('retail')} {currency}"
-                elif price_mode == "opt_retail":
-                    processed_text += f"\n\n📦 Опт: {calculated.get('wholesale')} {currency}\n🏷️ Розница: {calculated.get('retail')} {currency}"
+                if module == "store":
+                    try:
+                        processed_text = await prepare_card(raw_text, p_req, calculated,
+                                                            store_editor(custom_prompt, user))
+                    except UnsafeCard as exc:
+                        manager.add_log(f"Товар #{i + 1}", raw_text, "skipped",
+                                        {"id": msg_id, "donor": donor_clean, "detail": str(exc)})
+                        continue
                 else:
-                    processed_text += (
-                        f"\n\n📦 Опт: {calculated.get('wholesale')} {currency}"
-                        f"\n🤝 Дроп: {calculated.get('drop')} {currency}"
-                        f"\n🏷️ Розница: {calculated.get('retail')} {currency}"
-                    )
+                    base_p = custom_prompt or "Перепиши этот пост для Telegram-канала. Сделай его ярким, вовлекающим и уникальным."
+                    try:
+                        async with async_session() as db:
+                            rw_res = await ai_rewrite(RewriteRequest(
+                                text=clean_input, prompt=f"{base_p}\n\n{anti_donor_rules}", mode="news"), db, user)
+                            if rw_res and rw_res.get("rewritten_text"):
+                                processed_text = sanitize_donor_text(rw_res["rewritten_text"], allowed_bot=bot_username)
+                    except Exception as ai_err:
+                        logger.warning(f"[AutonomousWorker] AI rewrite fallback for post {msg_id}: {type(ai_err).__name__}")
 
-            if manager.get_state()["should_stop"]:
-                break
+                if manager.get_state()["should_stop"]:
+                    break
 
-            # Создание артикула (для магазина)
-            article_code = ""
-            if module == "store" and create_articles:
-                try:
-                    async with async_session() as db:
-                        art_res = await create_article(
-                            ArticleCreateRequest(
-                                title=processed_text.split("\n")[0][:120] or f"Товар #{i + 1}",
-                                description=processed_text,
-                                original_text=raw_text,
-                                price=f"{calculated['retail']} {currency}" if calculated.get("retail") else None,
-                                wholesale_price=f"{calculated['wholesale']} {currency}" if calculated.get("wholesale") else None,
-                                drop_price=f"{calculated['drop']} {currency}" if calculated.get("drop") else None,
-                                currency=currency,
-                                source_channel=donor_clean,
-                                target_channel=targets[0],
-                                category="Товар",
-                                article_prefix=article_prefix or "ART",
-                                source_msg_id=msg_id,
-                            ),
-                            db,
-                            user
-                        )
-                        article_code = art_res.get("article_code") or ""
-                except Exception as art_err:
-                    logger.warning(f"[AutonomousWorker] Failed to create article: {art_err}")
+                # Создание артикула (для магазина)
+                article_code = ""
+                if module == "store" and create_articles:
+                    try:
+                        async with async_session() as db:
+                            art_res = await create_article(
+                                ArticleCreateRequest(
+                                    title=processed_text.split("\n")[0][:120] or f"Товар #{i + 1}",
+                                    description=processed_text,
+                                    original_text=raw_text,
+                                    price=f"{calculated['retail']} {currency}" if calculated.get("retail") else None,
+                                    wholesale_price=f"{calculated['wholesale']} {currency}" if calculated.get("wholesale") else None,
+                                    drop_price=f"{calculated['drop']} {currency}" if calculated.get("drop") else None,
+                                    currency=currency,
+                                    source_channel=donor_clean,
+                                    target_channel=targets[0],
+                                    category=card_category(raw_text) or "Товар",
+                                    article_prefix=article_prefix or "ART",
+                                    source_msg_id=msg_id,
+                                ),
+                                db,
+                                user
+                            )
+                            article_code = art_res.get("article_code") or ""
+                    except Exception as art_err:
+                        logger.warning(f"[AutonomousWorker] Failed to create article: {art_err}")
+                    if not article_code:
+                        manager.add_log(item_label, raw_text, "error", {"id": msg_id, "donor": donor_clean,
+                                        "detail": "Не удалось создать артикул. Публикация отменена."})
+                        continue
 
-            if article_code:
-                processed_text += f"\n\n🏷️ **Артикул:** `{article_code}`"
-                if bot_username:
-                    processed_text += f"\n👉 [🛒 Чтобы заказать — нажмите сюда](https://t.me/{bot_username}?start={article_code})"
+                if article_code:
+                    processed_text += f"\n\n🏷️ **Артикул:** `{article_code}`"
+                    if bot_username:
+                        processed_text += f"\n👉 [🛒 Чтобы заказать — нажмите сюда](https://t.me/{bot_username}?start={article_code})"
+
+                if job:
+                    await recovery.write(recovery_db, job, prepared={"text": processed_text, "article": article_code})
 
             if manager.get_state()["should_stop"]:
                 break
@@ -827,8 +876,9 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
             is_skipped = False
             skip_detail = "Пропущен (дубликат)"
             publish_success = False
+            sent_targets = []
 
-            for target in targets:
+            for target in pending_targets:
                 if manager.get_state()["should_stop"]:
                     break
                 manager.update_state({
@@ -860,9 +910,12 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
                         skip_detail = send_res.get("detail") or "Пропущен (дубликат)"
                     elif send_res:
                         publish_success = True
+                        sent_targets.append(target)
                         last_media_count = send_res.get("media_count") or (1 if send_res.get("has_media") else 0)
                 except Exception as send_err:
                     logger.warning(f"[AutonomousWorker] Failed sending to {target}: {send_err}")
+                    manager.add_log(item_label, raw_text, "error", {"id": msg_id, "donor": donor_clean,
+                                    "detail": f"{target}: отправка не подтверждена. Проверьте канал перед повтором."})
 
             if manager.get_state()["should_stop"]:
                 break
@@ -872,8 +925,13 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
                     f"{item_label} #{i + 1}",
                     raw_text,
                     "skipped_duplicate",
-                    {"id": msg_id, "detail": skip_detail}
+                    {"id": msg_id, "donor": donor_clean, "detail": skip_detail}
                 )
+                continue
+
+            if not publish_success:
+                manager.add_log(item_label, raw_text, "error", {"id": msg_id, "donor": donor_clean,
+                                "detail": "Не удалось опубликовать товар"})
                 continue
 
             # Синхронизация с Mini App
@@ -881,15 +939,16 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
                 try:
                     from database.models import MiniAppPost
                     async with async_session() as db:
-                        db.add(MiniAppPost(
-                            title=processed_text.split("\n")[0][:120] or f"Товар #{i + 1}",
-                            text=processed_text,
-                            price=f"{calculated['retail']} {currency}" if calculated.get("retail") else None,
-                            source_channel=donor_clean,
-                            target_channel=targets[0],
-                            category="Store",
-                            media_urls=[]
-                        ))
+                        for destination in sent_targets:
+                            db.add(MiniAppPost(
+                                title=processed_text.split("\n")[0][:120] or f"Товар #{i + 1}",
+                                text=processed_text,
+                                price=f"{calculated['retail']} {currency}" if calculated.get("retail") else None,
+                                source_channel=donor_clean,
+                                target_channel=destination,
+                                category=card_category(raw_text) or "Store",
+                                media_urls=[]
+                            ))
                         await db.commit()
                 except Exception as ma_err:
                     logger.warning(f"[AutonomousWorker] MiniApp sync error: {ma_err}")
@@ -907,7 +966,7 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
                 raw_text,
                 "published",
                 {
-                    "id": msg_id,
+                    "id": msg_id, "donor": donor_clean,
                     "original": raw_text,
                     "processed": processed_text,
                     "prices": prices_log,
@@ -916,7 +975,7 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
             )
 
             # Обратный отсчёт паузы между постами на сервере
-            if interval_seconds > 0 and i < total_msgs - 1:
+            if interval_seconds > 0 and (i < total_msgs - 1 or store_live):
                 for sec in range(interval_seconds, 0, -1):
                     if manager.get_state()["should_stop"]:
                         break
@@ -933,7 +992,7 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
                 break
 
         # 3. Переход в живой мониторинг или завершение
-        if not manager.get_state()["should_stop"] and live_monitoring:
+        if not manager.get_state()["should_stop"] and live_monitoring and not store_live:
             try:
                 async with async_session() as db:
                     proj_req = ProjectCreateRequest(
@@ -963,7 +1022,7 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
                 "is_running": False,
                 "is_live_monitoring": False,
                 "countdown_sec": 0,
-                "status_message": f"🎉 Все {total_msgs} постов успешно выложены в {', '.join(targets)}!"
+                "status_message": f"Обработано {total_msgs}. Пропущено по цене: {skipped_prices}. Каналы: {', '.join(targets)}!"
             })
 
     except asyncio.CancelledError:
@@ -983,17 +1042,46 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
                 "status_message": f"Ошибка переноса: {exc}"
             })
     finally:
-        BACKGROUND_BATCH_WORKERS.pop(str(user_id), None)
+        if BACKGROUND_BATCH_WORKERS.get(str(user_id)) is asyncio.current_task():
+            BACKGROUND_BATCH_WORKERS.pop(str(user_id), None)
+
+
+class StorePreview(PriceSettings):
+    source: str = Field(min_length=1, max_length=4096)
+    body: Optional[str] = Field(default=None, max_length=8192)
+
+
+@app.post("/api/store/preview")
+async def store_preview(req: StorePreview, current_user: User = Depends(get_current_user)):
+    # No AI calls, article creation, downloads or Telegram requests.
+    amounts = calc_prices(req.source, req)
+    if not amounts:
+        return {"error": "Цена отсутствует или неоднозначна. Публикация будет пропущена."}
+    try:
+        text = checked_card(source_body(req.source, req.card), req.source, req, amounts, req.body)
+    except UnsafeCard as exc:
+        return {"error": str(exc)}
+    return {"text": text,
+            "base": base_price(req.source, req.currency), "prices": amounts}
 
 
 @app.get("/api/tasks/status")
 async def get_tasks_status(current_user: User = Depends(get_current_user)):
     """Получает статус текущей активной задачи парсинга (для телефона и ПК)."""
-    return task_managers.for_user(current_user.id).get_state()
+    state = task_managers.for_user(current_user.id).get_state()
+    if not state["is_running"]:
+        state["unconfirmed"] = await recovery.unconfirmed(recovery_db, str(current_user.id))
+    return state
 
 
 @app.post("/api/tasks/start")
 async def start_tasks(data: dict = None, current_user: User = Depends(get_current_user)):
+    from core.product_parser import start_lock
+    async with start_lock:
+        return await _start_tasks(data, current_user)
+
+
+async def _start_tasks(data: dict = None, current_user: User = Depends(get_current_user)):
     """
     Запускает автономную задачу парсинга на сервере (или сбрасывает флаг остановки).
     Если передан run_on_server=True, задача выполняется полностью в фоне на сервере!
@@ -1003,10 +1091,14 @@ async def start_tasks(data: dict = None, current_user: User = Depends(get_curren
     if uid in workers:
         raise HTTPException(409, "Сначала остановите или дождитесь фонового переноса фото.")
 
-    # Если предыдущий фоновый воркер ещё висит — отменяем его перед стартом нового
-    old_worker = BACKGROUND_BATCH_WORKERS.pop(uid, None)
+    if data and data.get("module", "store") == "store" and data.get("run_on_server"):
+        try:
+            PriceSettings.model_validate(data)
+        except ValidationError:
+            raise HTTPException(422, "Проверьте наценки, валюту и порядок порогов.")
+    old_worker = BACKGROUND_BATCH_WORKERS.get(uid)
     if old_worker and not old_worker.done():
-        old_worker.cancel()
+        raise HTTPException(409, "Сначала остановите активное задание.")
 
     payload = data or {}
     task_manager = task_managers.for_user(current_user.id)
@@ -1014,6 +1106,9 @@ async def start_tasks(data: dict = None, current_user: User = Depends(get_curren
     donor_first = donors_list[0] if donors_list else ""
     total_limit = int(payload.get("limit") or payload.get("total") or 0)
 
+    if payload.get("run_on_server") and (not donors_list or not payload.get("targets")):
+        raise HTTPException(422, "Укажите источники и целевые каналы.")
+    job = await recovery.configure(recovery_db, uid, payload)
     task_manager.start(
         module=payload.get("module", "store"),
         donor=donor_first,
@@ -1022,7 +1117,7 @@ async def start_tasks(data: dict = None, current_user: User = Depends(get_curren
     )
 
     if payload.get("run_on_server"):
-        worker_task = asyncio.create_task(_run_autonomous_batch_worker(uid, payload))
+        worker_task = asyncio.create_task(_run_autonomous_batch_worker(uid, payload, job))
         BACKGROUND_BATCH_WORKERS[uid] = worker_task
         logger.info(f"[TaskManager] Autonomous server batch worker started for user {current_user.phone_number} (module: {payload.get('module')}, limit: {total_limit})")
     else:
@@ -1043,6 +1138,12 @@ async def sync_tasks_status(data: dict, current_user: User = Depends(get_current
 
 @app.post("/api/tasks/stop")
 async def stop_tasks(current_user: User = Depends(get_current_user)):
+    from core.product_parser import start_lock
+    async with start_lock:
+        return await _stop_tasks(current_user)
+
+
+async def _stop_tasks(current_user: User = Depends(get_current_user)):
     """Мгновенно останавливает активную задачу с любого устройства (ПК или телефон)."""
     uid = str(current_user.id)
     task_manager = task_managers.for_user(current_user.id)
@@ -1050,6 +1151,8 @@ async def stop_tasks(current_user: User = Depends(get_current_user)):
     bg_worker = BACKGROUND_BATCH_WORKERS.pop(uid, None)
     if bg_worker and not bg_worker.done():
         bg_worker.cancel()
+        await asyncio.gather(bg_worker, return_exceptions=True)
+    await recovery.configure(recovery_db, uid)
     logger.info(f"[TaskManager] Task stopped by user {current_user.phone_number}")
     return {"status": "stopped", "state": task_manager.get_state()}
 
@@ -1065,6 +1168,7 @@ async def logout(
     response.delete_cookie(key=COOKIE_NAME, samesite="lax")
     try:
         current_user = await get_current_user(access_token, authorization)
+        await stop_tasks(current_user)
         await user_clients.disconnect_user(current_user.id)
     except HTTPException:
         pass
@@ -1094,7 +1198,8 @@ def clean_channel_identifier(channel_str: str) -> str:
 # ДЕДУПЛИКАЦИЯ: Память опубликованных постов
 # ============================================================
 
-PUBLISHED_POST_KEYS = set()    # Набор видов: "{clean_src}:{msg_id}"
+SEND_LOCKS = [asyncio.Lock() for _ in range(128)]
+PUBLISHED_POST_KEYS = set()
 PUBLISHED_TEXT_HASHES = set()  # Хэши текстов
 PUBLISHED_IMAGE_HASHES: List[dict] = []  # [{"time": datetime, "hash": ImageHash, "key": str}]
 
@@ -1104,10 +1209,10 @@ def get_simple_hash(text: str) -> str:
     if not text:
         return ""
     clean = re.sub(r'\s+', '', text.lower())
-    return hashlib.md5(clean[:300].encode('utf-8')).hexdigest()
+    return hashlib.md5(clean.encode('utf-8')).hexdigest()
 
 
-def is_visual_duplicate(image_path: str, max_age_hours: int = 24, max_distance: int = 8) -> bool:
+def is_visual_duplicate(image_path: str, max_age_hours: int = 24, max_distance: int = 8, *, scope) -> bool:
     """
     Проверяет, выкладывалось ли визуально идентичное фото за последние 24 часа.
     Использует dhash/phash через ImageHash.
@@ -1133,6 +1238,8 @@ def is_visual_duplicate(image_path: str, max_age_hours: int = 24, max_distance: 
         PUBLISHED_IMAGE_HASHES = [item for item in PUBLISHED_IMAGE_HASHES if item["time"] > cutoff]
 
         for item in PUBLISHED_IMAGE_HASHES:
+            if item["scope"] != scope:
+                continue
             distance = new_hash - item["hash"]
             if distance <= max_distance:
                 logger.info(f"[Visual Deduplication] Duplicate photo detected! Distance {distance} <= {max_distance} (key: {item.get('key')})")
@@ -1143,7 +1250,7 @@ def is_visual_duplicate(image_path: str, max_age_hours: int = 24, max_distance: 
         return False
 
 
-def register_image_hash(image_path: str, key: str = ""):
+def register_image_hash(image_path: str, key: str = "", *, scope):
     """Регистрирует хэш фото в глобальной памяти за последние 24 часа."""
     if not os.path.exists(image_path):
         return
@@ -1157,7 +1264,7 @@ def register_image_hash(image_path: str, key: str = ""):
 
         with Image.open(image_path) as img:
             h = imagehash.phash(img)
-        PUBLISHED_IMAGE_HASHES.append({"time": datetime.utcnow(), "hash": h, "key": key})
+        PUBLISHED_IMAGE_HASHES.append({"time": datetime.utcnow(), "hash": h, "key": key, "scope": scope})
         logger.info(f"[Visual Deduplication] Registered photo hash for key: {key}")
     except Exception as e:
         logger.warning(f"[Visual Deduplication] Failed to register image hash for {image_path}: {e}")
@@ -1190,109 +1297,7 @@ async def batch_fetch(req: FetchRequest, current_user: User = Depends(get_curren
         # Сортируем по ID по возрастанию (хронологический порядок: старые -> новые)
         raw_msgs.sort(key=lambda m: m.id)
 
-        # Предварительная группировка альбомов по grouped_id:
-        # grouped_id -> { "msgs": [...], "caption": "...", "first_id": 123 }
-        groups_by_id = {}
-        for m in raw_msgs:
-            gid = getattr(m, "grouped_id", None)
-            if gid:
-                if gid not in groups_by_id:
-                    groups_by_id[gid] = {"msgs": [], "caption": "", "first_id": m.id}
-                groups_by_id[gid]["msgs"].append(m)
-                if m.text and len(m.text.strip()) > len(groups_by_id[gid]["caption"]):
-                    groups_by_id[gid]["caption"] = m.text.strip()
-
-        result = []
-        skip_ids = set()
-
-        i = 0
-        while i < len(raw_msgs) and len(result) < req.limit:
-            msg = raw_msgs[i]
-            if msg.id in skip_ids:
-                i += 1
-                continue
-
-            gid = getattr(msg, "grouped_id", None)
-
-            # --- СЛУЧАЙ 1: Сообщение является частью альбома (grouped_id) ---
-            if gid and gid in groups_by_id:
-                g_data = groups_by_id[gid]
-                # Добавляем все фото этого альбома в skip_ids, чтобы не дублировать
-                for am in g_data["msgs"]:
-                    skip_ids.add(am.id)
-
-                caption = g_data["caption"]
-                first_msg_id = g_data["first_id"]
-
-                # Если внутри альбома не было текста — проверяем следующий пост
-                if not caption:
-                    last_idx = max(raw_msgs.index(am) for am in g_data["msgs"])
-                    if last_idx + 1 < len(raw_msgs):
-                        next_m = raw_msgs[last_idx + 1]
-                        if next_m.text and not (next_m.photo or next_m.video or next_m.document or next_m.media):
-                            caption = next_m.text.strip()
-                            skip_ids.add(next_m.id)
-
-                # Добавляем только если текст реальный и имеет смысл (не просто короткое слово)
-                if caption and len(caption) >= 10:
-                    result.append({
-                        "id": first_msg_id,
-                        "text": caption,
-                        "date": msg.date.isoformat() if msg.date else "",
-                        "media_type": "photo",
-                        "grouped_id": gid,
-                        "url": f"https://t.me/{clean_target.lstrip('@')}/{first_msg_id}",
-                    })
-                i += 1
-                continue
-
-            # --- СЛУЧАЙ 2: Одиночное сообщение (без grouped_id) ---
-            has_media = bool(msg.photo or msg.video or msg.document or msg.media)
-            text = (msg.text or "").strip()
-
-            # Одиночное медиа без текста — ищем следующий пост с текстом
-            if has_media and not text:
-                skip_ids.add(msg.id)
-                if i + 1 < len(raw_msgs):
-                    next_m = raw_msgs[i + 1]
-                    if next_m.text and not (next_m.photo or next_m.video or next_m.document or next_m.media):
-                        matched_text = next_m.text.strip()
-                        skip_ids.add(next_m.id)
-                        if len(matched_text) >= 10:
-                            result.append({
-                                "id": msg.id,
-                                "text": matched_text,
-                                "date": msg.date.isoformat() if msg.date else "",
-                                "media_type": "photo",
-                                "grouped_id": None,
-                                "url": f"https://t.me/{clean_target.lstrip('@')}/{msg.id}",
-                            })
-                i += 1
-                continue
-
-            # Одиночное сообщение с текстом
-            if text and len(text) >= 10:
-                skip_ids.add(msg.id)
-                media_msg_id = msg.id
-                if not has_media and i > 0:
-                    prev_m = raw_msgs[i - 1]
-                    if (prev_m.photo or prev_m.media) and not (prev_m.text or "").strip():
-                        media_msg_id = prev_m.id
-                        has_media = True
-
-                result.append({
-                    "id": media_msg_id,
-                    "text": text,
-                    "date": msg.date.isoformat() if msg.date else "",
-                    "media_type": "photo" if has_media else "none",
-                    "grouped_id": None,
-                    "url": f"https://t.me/{clean_target.lstrip('@')}/{msg.id}",
-                })
-                i += 1
-                continue
-
-            skip_ids.add(msg.id)
-            i += 1
+        result = collect_posts(raw_msgs, clean_target)
 
         # Сохраняем фото последнего запарсенного поста для примерки
         try:
@@ -1340,6 +1345,14 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
         client = await user_clients.get_client(current_user)
     except ValueError as e:
         raise HTTPException(status_code=401, detail=str(e))
+    dest = clean_channel_identifier(req.destination)
+    scope = (str(current_user.id), channel_key(dest))
+    async with SEND_LOCKS[hash(scope) % len(SEND_LOCKS)]:
+        return await _send_once(req, client, scope)
+
+
+async def _send_once(req, client, scope):
+    scratch = None
     try:
         clean_dest = clean_channel_identifier(req.destination)
         clean_src = clean_channel_identifier(req.source_channel) if req.source_channel else ""
@@ -1349,13 +1362,20 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
         req.text = sanitize_donor_text(req.text, allowed_bot=req.bot_username)
 
         # 1. Защита от дубликатов: Проверка по ID поста и хешу текста
-        msg_key = f"{clean_src}:{req.msg_id}" if clean_src and req.msg_id else None
-        text_hash = get_simple_hash(req.text)
+        msg_key = delivery_key(scope[0], scope[1], clean_src, req.msg_id) if clean_src and req.msg_id else None
+        digest = get_simple_hash(req.text)
+        text_hash = (scope, digest) if digest else None
 
         if msg_key and msg_key in PUBLISHED_POST_KEYS:
             logger.info(f"[Deduplication] Skip duplicate post key: {msg_key}")
             return {"status": "skipped", "reason": "duplicate", "detail": "Пост с таким ID уже публиковался ранее"}
 
+        if msg_key:
+            state = await recovery.delivery_state(recovery_db, msg_key)
+            if state == "sent":
+                return {"status": "skipped", "reason": "duplicate", "detail": "Уже отправлено в этот канал"}
+            if state == "unknown":
+                raise ValueError("Нет подтверждения Telegram. Проверьте целевой канал перед повтором.")
         if text_hash and text_hash in PUBLISHED_TEXT_HASHES:
             logger.info(f"[Deduplication] Skip duplicate text hash")
             return {"status": "skipped", "reason": "duplicate", "detail": "Идентичный пост уже публиковался ранее"}
@@ -1371,55 +1391,31 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
         if clean_src and req.msg_id and req.download_media:
             try:
                 src_entity = await client.get_entity(clean_src)
-                src_msg = await client.get_messages(src_entity, ids=req.msg_id)
-
-                # Получаем сообщения вокруг req.msg_id (от msg_id-15 до msg_id+15)
-                neighbor_ids = list(range(max(1, req.msg_id - 15), req.msg_id + 16))
-                around_msgs_raw = await client.get_messages(src_entity, ids=neighbor_ids)
-                around_msgs = [m for m in around_msgs_raw if m is not None]
-
-                # 💡 Если картинки отправлены отдельным постом (до или после текста) — ищем их у соседей!
-                if src_msg and not src_msg.media:
-                    for m_item in sorted(around_msgs, key=lambda m: abs(m.id - req.msg_id)):
-                        if m_item and m_item.media:
-                            src_msg = m_item
-                            logger.info(f"[Media Stitcher] Bound neighbor media msg {m_item.id} to text msg {req.msg_id}")
-                            break
-
-                if src_msg and src_msg.media:
+                src_msg = await read_retry(client.get_messages, src_entity, ids=req.msg_id)
+                if not src_msg:
+                    raise ValueError("Исходное сообщение недоступно")
+                if src_msg.media:
                     temp_dir = os.path.join(os.getcwd(), "temp_media")
                     os.makedirs(temp_dir, exist_ok=True)
-
-                    # Проверяем, является ли пост частью медиа-альбома (группы фото/видео)
+                    scratch = tempfile.TemporaryDirectory(dir=temp_dir)
                     grouped_msgs = [src_msg]
-                    grouped_id = getattr(src_msg, "grouped_id", None)
-                    if grouped_id:
-                        album_items = [
-                            m for m in around_msgs
-                            if getattr(m, "grouped_id", None) == grouped_id and m.media
-                        ]
-                        if album_items:
-                            grouped_msgs = sorted(album_items, key=lambda m: m.id)
-                    else:
-                        # Если grouped_id нет, но есть последовательные сообщения с фото/видео (галерея)
-                        adjacent_media = [
-                            m for m in around_msgs
-                            if m.media and (m.id == src_msg.id or (abs(m.id - src_msg.id) <= 4 and (not m.text or len(m.text.strip()) < 10)))
-                        ]
-                        if len(adjacent_media) > 1:
-                            grouped_msgs = sorted(adjacent_media, key=lambda m: m.id)
-
-                    # Скачиваем ВСЕ медиа-файлы альбома
+                    gid = getattr(src_msg, "grouped_id", None)
+                    if gid:
+                        ids = list(range(max(1, src_msg.id - 15), src_msg.id + 16))
+                        nearby = await read_retry(client.get_messages, src_entity, ids=ids)
+                        grouped_msgs = sorted((m for m in nearby if m and getattr(m, "grouped_id", None) == gid),
+                                              key=lambda m: m.id)
+                        if not any(m.id == src_msg.id for m in grouped_msgs) or any(not m.media for m in grouped_msgs):
+                            raise ValueError("Не удалось получить полный альбом")
                     media_files = []
                     for m in grouped_msgs:
-                        try:
-                            f_path = await client.download_media(m, file=temp_dir)
-                            if f_path and os.path.exists(f_path):
-                                media_files.append(f_path)
-                        except Exception as dl_err:
-                            logger.warning(f"Download failed for item in msg {m.id}: {dl_err}")
+                        path = await read_retry(client.download_media, m, file=scratch.name)
+                        if not path or not os.path.isfile(path) or not os.path.getsize(path):
+                            raise ValueError(f"Не удалось скачать файл {m.id}")
+                        media_files.append(path)
 
                     if media_files:
+                        supplier_keys = await asyncio.to_thread(image_keys, media_files) if req.article_code else []
                         try:
                             latest_pin = os.path.join(temp_dir, "latest_parsed_garment.jpg")
                             for mf in media_files:
@@ -1433,7 +1429,7 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
                             if req.article_code:
                                 is_photo_dup = False
                                 for f_path in media_files:
-                                    if is_visual_duplicate(f_path, max_age_hours=24, max_distance=8):
+                                    if is_visual_duplicate(f_path, max_age_hours=24, max_distance=8, scope=scope):
                                         is_photo_dup = True
                                         break
 
@@ -1463,27 +1459,12 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
                                     logger.warning(f"[BatchSend] Media enhancement failed: {wm_err}, proceeding with original media")
 
                             # Публикация в канал (единым постом/альбомом с описанием)
-                            sent_res = None
+                            if len(media_files) != len(grouped_msgs):
+                                raise ValueError("Неполный альбом после обработки")
                             if len(media_files) == 1:
-                                try:
-                                    sent_res = await client.send_file(
-                                        clean_dest,
-                                        media_files[0],
-                                        caption=req.text,
-                                        buttons=buttons
-                                    )
-                                except Exception:
-                                    sent_res = await client.send_file(
-                                        clean_dest,
-                                        media_files[0],
-                                        caption=req.text
-                                    )
+                                sent_res = await recovery.send_guarded(recovery_db, msg_key, client.send_file, clean_dest, media_files[0], caption=req.text, buttons=buttons)
                             else:
-                                sent_res = await client.send_file(
-                                    clean_dest,
-                                    media_files,
-                                    caption=req.text
-                                )
+                                sent_res = await recovery.send_guarded(recovery_db, msg_key, client.send_file, clean_dest, media_files, caption=req.text)
 
                             sent_msg_ids = []
                             sent_msg_id = None
@@ -1495,6 +1476,12 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
                                     sent_msg_id = getattr(sent_res, 'id', None)
                                     sent_msg_ids = [sent_msg_id] if sent_msg_id else []
 
+                            if not sent_msg_id or len(sent_msg_ids) != len(media_files):
+                                raise ValueError("Telegram не подтвердил отправку всего альбома")
+                            if msg_key:
+                                PUBLISHED_POST_KEYS.add(msg_key)
+                            if text_hash:
+                                PUBLISHED_TEXT_HASHES.add(text_hash)
                             clean_ch_name = clean_dest.lstrip('@')
                             post_url = f"https://t.me/{clean_ch_name}/{sent_msg_id}" if sent_msg_id else None
 
@@ -1506,6 +1493,7 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
                                         art_res = await s_art.execute(select(ArticleItem).where(ArticleItem.article_code == req.article_code))
                                         art_obj = art_res.scalar_one_or_none()
                                         if art_obj:
+                                            art_obj.supplier_hashes = supplier_keys
                                             art_obj.target_channel = clean_dest
                                             art_obj.target_msg_id = sent_msg_id
                                             if sent_msg_ids:
@@ -1606,10 +1594,8 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
                             logger.info(f"Published media ({len(media_files)} files) for msg {req.msg_id} to {clean_dest}")
 
                             # Регистрируем в памяти дубликатов (текст + ID + хэш картинок)
-                            if msg_key: PUBLISHED_POST_KEYS.add(msg_key)
-                            if text_hash: PUBLISHED_TEXT_HASHES.add(text_hash)
                             for f_path in media_files:
-                                register_image_hash(f_path, key=msg_key or req.article_code or "")
+                                register_image_hash(f_path, scope=scope, key=msg_key or req.article_code or "")
 
                             return {"status": "sent", "has_media": True, "media_count": len(media_files), "sent_msg_id": sent_msg_id, "telegram_post_url": post_url}
                         finally:
@@ -1619,19 +1605,18 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
                                         os.remove(f_path)
                                 except Exception:
                                     pass
-            except (UsernameNotOccupiedError, UsernameInvalidError, ChannelPrivateError, ChatAdminRequiredError):
+            except Exception:
+                logger.warning("Ошибка обработки медиа %s. Повторная отправка отключена.", req.msg_id)
                 raise
-            except Exception as media_err:
-                logger.warning(f"Media album download/send failed for msg {req.msg_id}: {media_err}, falling back to text message")
 
-        # Обычная отправка текста если медиа нет или отключено
-        sent_txt_res = None
-        try:
-            sent_txt_res = await client.send_message(clean_dest, req.text, buttons=buttons)
-        except Exception:
-            sent_txt_res = await client.send_message(clean_dest, req.text)
-
-        sent_msg_id = getattr(sent_txt_res, 'id', None) if sent_txt_res else None
+        sent_txt_res = await recovery.send_guarded(recovery_db, msg_key, client.send_message, clean_dest, req.text, buttons=buttons)
+        sent_msg_id = getattr(sent_txt_res, "id", None)
+        if not sent_msg_id:
+            raise ValueError("Telegram не подтвердил отправку")
+        if msg_key:
+            PUBLISHED_POST_KEYS.add(msg_key)
+        if text_hash:
+            PUBLISHED_TEXT_HASHES.add(text_hash)
         clean_ch_name = clean_dest.lstrip('@')
         post_url = f"https://t.me/{clean_ch_name}/{sent_msg_id}" if sent_msg_id else None
 
@@ -1674,9 +1659,6 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
         except Exception as p_log_err:
             logger.warning(f"Could not log to parsed_posts: {p_log_err}")
 
-        # Регистрируем в памяти дубликатов
-        if msg_key: PUBLISHED_POST_KEYS.add(msg_key)
-        if text_hash: PUBLISHED_TEXT_HASHES.add(text_hash)
 
         return {"status": "sent", "has_media": False, "sent_msg_id": sent_msg_id, "telegram_post_url": post_url}
     except FloodWaitError as e:
@@ -1694,6 +1676,9 @@ async def batch_send(req: SendRequest, current_user: User = Depends(get_current_
     except Exception as e:
         logger.error(f"batch_send failed: {e}")
         raise HTTPException(status_code=400, detail=f"Не удалось отправить в канал '{req.destination}': {e}")
+    finally:
+        if scratch is not None:
+            scratch.cleanup()
 
 
 # ============================================================
@@ -1939,6 +1924,8 @@ async def ai_rewrite(
         clean_rewritten = sanitize_donor_text(rewritten)
         return {"rewritten_text": clean_rewritten, "tokens_used": tokens_used}
 
+    except AIQuotaError:
+        raise HTTPException(status_code=429, detail="Лимит запросов AI исчерпан", headers={"Retry-After": "60"})
     except AIRewriteError as e:
         logger.error(f"AI rewrite error after retries: {e}")
         raise HTTPException(status_code=503, detail=f"AI сервис временно недоступен: {e}")
@@ -2002,6 +1989,8 @@ async def test_own_ai_key(
             api_key=api_key,
         )
         return {"status": "ok", "message": "✅ Ключ работает!", "provider": provider}
+    except AIQuotaError:
+        raise HTTPException(status_code=429, detail="Лимит запросов AI исчерпан", headers={"Retry-After": "60"})
     except AIRewriteError as e:
         logger.error(f"test_own_ai_key failed: {e}")
         raise HTTPException(status_code=429, detail=f"Ошибка проверки ключа: {e}")
@@ -2651,6 +2640,9 @@ def extract_sizes_and_product_type(text: str, category_hint: str = "") -> tuple[
     is_shoe = any(w in full_txt for w in shoe_keywords)
     is_clothing = any(w in full_txt for w in clothing_keywords)
 
+    if re.search(r"\b(?:размер\s+едины[йи]|едины[йи]\s+размер|one[ -]size)\b", full_txt):
+        return {"one_size": 1}, "shoes" if is_shoe else "clothing"
+
     if is_shoe:
         product_type = "shoes"
     elif is_clothing:
@@ -2719,11 +2711,9 @@ class OrderStatusUpdateRequest(BaseModel):
 async def _generate_article_code(db: AsyncSession, prefix: str = "ART") -> str:
     """Генерирует уникальный артикул вида ART-0001, ART-0002, ..."""
     result = await db.execute(
-        select(ArticleItem).where(ArticleItem.article_code.like(f"{prefix}-%")).order_by(ArticleItem.created_at.desc())
+        select(ArticleItem.article_code).where(ArticleItem.article_code.startswith(prefix + "-", autoescape=True))
     )
-    existing = result.scalars().all()
-    next_num = len(existing) + 1
-    return f"{prefix}-{str(next_num).zfill(4)}"
+    return next_article_code(prefix, result.scalars())
 
 
 @app.post("/api/articles")
@@ -2743,6 +2733,7 @@ async def create_article(req: ArticleCreateRequest, db: AsyncSession = Depends(g
     clean_title = sanitize_donor_text(req.title or article_code)
 
     article = ArticleItem(
+        supplier_owner=str(current_user.id),
         article_code=article_code,
         title=clean_title,
         description=clean_desc,
@@ -2760,8 +2751,20 @@ async def create_article(req: ArticleCreateRequest, db: AsyncSession = Depends(g
         telegram_post_url=req.telegram_post_url,
         source_msg_id=req.source_msg_id
     )
-    db.add(article)
-    await db.commit()
+    from sqlalchemy.exc import IntegrityError
+    for attempt in range(3):
+        db.add(article)
+        try:
+            await db.commit()
+            break
+        except IntegrityError:
+            await db.rollback()
+            if attempt == 2:
+                raise
+            candidate = await _generate_article_code(db, req.article_prefix or "ART")
+            if candidate == article_code:
+                raise
+            article.article_code = article_code = candidate
     await db.refresh(article)
     logger.info(f"Created article {article_code} | Type: {final_product_type} | Sizes: {list(final_stock.keys())}")
     # Получаем username бота из конфига (если настроен)
@@ -2780,6 +2783,15 @@ async def create_article(req: ArticleCreateRequest, db: AsyncSession = Depends(g
         "article_id": article.id,
         "bot_deeplink": f"https://t.me/{bot_username_val}?start={article_code}"
     }
+
+
+@app.get("/api/store/suppliers")
+async def supplier_matches(db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    rows = (await db.execute(select(ArticleItem).where(
+        ArticleItem.supplier_owner == str(current_user.id), ArticleItem.is_active.is_(True),
+        ArticleItem.source_channel.isnot(None)
+    ).order_by(ArticleItem.created_at.desc()).limit(300))).scalars().all()
+    return {"scanned": len(rows), "pairs": await asyncio.to_thread(compare_suppliers, rows)}
 
 
 @app.get("/api/articles")
@@ -3178,6 +3190,8 @@ async def delete_article(article_id: str, db: AsyncSession = Depends(get_db), cu
     article = result.scalar_one_or_none()
     if not article:
         raise HTTPException(status_code=404, detail="Article not found")
+    if await db.scalar(select(Order.id).where(Order.article_id == article.id, Order.items.isnot(None)).limit(1)):
+        raise HTTPException(409, "С этим артикулом связана заявка. Снимите товар с продажи, чтобы сохранить историю.")
     await db.delete(article)
     await db.commit()
     return {"status": "deleted"}
@@ -3272,18 +3286,7 @@ def start_order_bot_subprocess():
         except Exception:
             pass
     try:
-        import sqlite3
-        db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "editorial.db")
-        if os.path.exists(db_path):
-            conn = sqlite3.connect(db_path)
-            c = conn.cursor()
-            c.execute("SELECT bot_token, is_active FROM order_bot_configs LIMIT 1")
-            row = c.fetchone()
-            conn.close()
-            if not row or not row[0] or not row[1]:
-                logger.info("[OrderBot] No active bot token in DB yet.")
-                return
-
+        # The child checks the active configuration in the configured database.
         bot_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "order_bot_handler.py")
         ORDER_BOT_PROCESS = subprocess.Popen([sys.executable, bot_script])
         logger.info(f"[OrderBot] Started order bot background process (PID {ORDER_BOT_PROCESS.pid})")
@@ -3330,11 +3333,22 @@ async def stop_order_bot(db: AsyncSession = Depends(get_db), current_user: User 
 
 # ── Orders ────────────────────────────────────────────────────
 
+def visible_orders(user):
+    # A cart can only contain products from the same owner. Legacy unassigned
+    # products are available to admins or a single active shop account.
+    query = select(Order).join(ArticleItem, Order.article_id == ArticleItem.id)
+    if user.is_admin:
+        return query
+    other_active = select(User.id).where(User.is_active.is_(True), User.id != user.id).exists()
+    return query.where((ArticleItem.supplier_owner == str(user.id)) |
+                       (ArticleItem.supplier_owner.is_(None) & ~other_active))
+
+
 @app.get("/api/orders")
 async def list_orders(db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Получить все заказы."""
     result = await db.execute(
-        select(Order).order_by(Order.created_at.desc()).limit(200)
+        visible_orders(current_user).order_by(Order.created_at.desc()).limit(200)
     )
     orders = result.scalars().all()
     return {
@@ -3348,6 +3362,11 @@ async def list_orders(db: AsyncSession = Depends(get_db), current_user: User = D
                 "customer_phone": o.customer_phone,
                 "customer_username": o.customer_username,
                 "selected_size": o.selected_size,
+                "selected_color": o.selected_color,
+                "purchase_mode": o.purchase_mode,
+                "items": o.items,
+                "shipment": o.shipment,
+                "order_total": o.order_total,
                 "foot_size_cm": o.foot_size_cm,
                 "height_weight": o.height_weight,
                 "supplier_message": o.supplier_message,
@@ -3365,7 +3384,7 @@ async def list_orders(db: AsyncSession = Depends(get_db), current_user: User = D
 @app.put("/api/orders/{order_id}/status")
 async def update_order_status(order_id: str, req: OrderStatusUpdateRequest, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Обновить статус заказа."""
-    result = await db.execute(select(Order).where(Order.id == order_id))
+    result = await db.execute(visible_orders(current_user).where(Order.id == order_id))
     order = result.scalar_one_or_none()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
@@ -3410,7 +3429,7 @@ async def get_activity_history(db: AsyncSession = Depends(get_db), current_user:
 
     # 2. Заказы покупателей
     res_orders = await db.execute(
-        select(Order).order_by(Order.created_at.desc()).limit(50)
+        visible_orders(current_user).order_by(Order.created_at.desc()).limit(50)
     )
     orders = res_orders.scalars().all()
     for o in orders:
@@ -3419,7 +3438,7 @@ async def get_activity_history(db: AsyncSession = Depends(get_db), current_user:
         color_str = f", цвет: {o.selected_color}" if getattr(o, 'selected_color', None) else ""
         history_items.append({
             "id": f"ord-{o.id}",
-            "action": f"🛍️ Заказ товара {o.article_code}",
+            "action": f"🛍️ Заявка #{o.id[-6:].upper()} · {o.quantity or 1} шт.",
             "details": f"Покупатель: {o.customer_name or 'Клиент'} ({o.customer_phone or 'тел. не указан'}{size_str}{color_str})",
             "type": "success",
             "time": dt.strftime("%H:%M:%S"),
@@ -3610,25 +3629,31 @@ async def fetch_product_parser_posts(donor, limit, user):
     return await batch_fetch(FetchRequest(channel=donor, limit=limit), user, None)
 
 
+def store_editor(prompt, user):
+    async def edit(title, rule):
+        from database.session import async_session
+        async with async_session() as db:
+            return await ai_rewrite(RewriteRequest(text=title, prompt=f"{prompt or ''}\n\n{rule}",
+                                                   mode="product"), db, user)
+    return edit
+
+
 async def prepare_product_parser_post(req, post, donor, user):
     from core.donor_sanitizer import sanitize_donor_text
     from core.product_pricing import prices
     from database.session import async_session
     calculated = prices(post["text"], req) if req.module == "store" else {}
-    original = sanitize_donor_text(post["text"])
-    text = original
-    if req.prompt.strip():
-        async with async_session() as db:
-            result = await ai_rewrite(RewriteRequest(text=original, prompt=req.prompt +
-                                      ("\nНе указывай цены: рассчитанные цены добавит сервер." if calculated else ""),
-                                      mode="product" if req.module == "store" else "news"), db, user)
-            text = result["rewritten_text"]
-    if calculated:
-        import re
-        text = "\n".join(line for line in text.splitlines() if not re.search(
-            r"(?:цена|стоимость|опт|дроп|розница|₽|руб|\$|€)", line, re.I)).strip()
-        labels = {"retail": "🏷️ Цена" if req.price_mode == "single" else "🏷️ Розница", "wholesale": "📦 Опт", "drop": "🤝 Дроп"}
-        text += "\n\n" + "\n".join(f"{labels[key]}: {value} {req.currency}" for key, value in calculated.items())
+    if req.module == "store":
+        if not calculated:
+            raise UnsafeCard("Цена отсутствует или неоднозначна")
+        editor = store_editor(req.prompt, user) if req.prompt.strip() else None
+        text = await prepare_card(post["text"], req, calculated, editor)
+    else:
+        text = sanitize_donor_text(post["text"])
+        if req.prompt.strip() and text:
+            async with async_session() as db:
+                result = await ai_rewrite(RewriteRequest(text=text, prompt=req.prompt, mode="news"), db, user)
+                text = result["rewritten_text"]
     article_id = None
     if req.module == "store" and req.create_articles:
         async with async_session() as db:
@@ -3638,7 +3663,7 @@ async def prepare_product_parser_post(req, post, donor, user):
                 wholesale_price=f"{calculated['wholesale']} {req.currency}" if "wholesale" in calculated else None,
                 drop_price=f"{calculated['drop']} {req.currency}" if "drop" in calculated else None,
                 currency=req.currency, source_channel=donor, target_channel=req.targets[0],
-                source_msg_id=post["id"], article_prefix=req.article_prefix), db, user)
+                category=card_category(post["text"]) or "Товар", source_msg_id=post["id"], article_prefix=req.article_prefix), db, user)
             article_id = result["article_id"]
             text += f"\n\n🏷️ Артикул: {result['article_code']}"
             bot_config = (await db.execute(select(OrderBotConfig).limit(1))).scalar_one_or_none()

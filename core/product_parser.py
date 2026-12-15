@@ -1,16 +1,22 @@
 """Owner-scoped background photo parser. No paid retries or restart resumption."""
 import asyncio
+import os
+import shutil
 import time
 import uuid
-from datetime import datetime, timezone
+from core.store_stream import new_posts, read_retry, snapshot, unique_channels
 from typing import Literal
 
 import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from pydantic import BaseModel, Field
+from pydantic import Field
 from sqlalchemy import select
 
 from core.auth import get_current_user
+from core.product_pricing import PriceSettings, prices
+from core.store_cards import category
+from core.store_rewrite import UnsafeCard
+from core.supplier_matches import image_keys
 from core import product_images as images
 from core.task_manager import task_managers
 from database.models import ProductParserProfile, ProductParserJob, User, ParsedPostItem
@@ -27,7 +33,7 @@ def configure(fetch, prepare, clean):
     fetch_posts, prepare_post, clean_channel = fetch, prepare, clean
 
 
-class ParserStart(BaseModel):
+class ParserStart(PriceSettings):
     request_id: uuid.UUID
     module: Literal["parser", "store"] = "parser"
     donors: list[str] = Field(min_length=1, max_length=10)
@@ -41,12 +47,6 @@ class ParserStart(BaseModel):
     article_prefix: str = Field(default="ART", min_length=1, max_length=20)
     filter_ads: bool = False
     live_monitoring: bool = False
-    price_mode: Literal["single", "opt_retail", "three_tier"] = "single"
-    single_markup: float = Field(default=30, ge=0, le=1000)
-    wholesale_markup: float = Field(default=10, ge=0, le=1000)
-    drop_markup: float = Field(default=20, ge=0, le=1000)
-    retail_markup: float = Field(default=30, ge=0, le=1000)
-    currency: str = Field(default="₽", max_length=10)
 
 
 def profile_public(row):
@@ -132,6 +132,8 @@ async def start(req: ParserStart, user=Depends(get_current_user), db=Depends(get
                         raise ValueError("No posting permission")
             except Exception:
                 raise HTTPException(422, "Не удалось открыть один из каналов. Проверьте доноров, целевые каналы и права Telegram-аккаунта.")
+        req.donors = unique_channels([clean_channel(d) for d in req.donors])
+        req.targets = unique_channels([clean_channel(t) for t in req.targets])
         payload = req.model_dump(mode="json")
         payload.update(subject=profile.subject, scene=profile.scene)
         row = ProductParserJob(id=str(req.request_id), user_id=str(user.id), status="running", payload=payload,
@@ -171,19 +173,19 @@ async def update(job_id, **changes):
 
 async def collect_album(client, donor, post):
     """Use exact Telegram group IDs; never borrow a neighboring product."""
-    source = await client.get_messages(donor, ids=post["id"])
+    source = await read_retry(client.get_messages, donor, ids=post["id"])
     if not source or not source.photo:
         raise ValueError("В посте нет фотографии товара. Видео и документы в этом режиме не обрабатываются.")
     group = getattr(source, "grouped_id", None)
     messages = [source]
     if group:
-        nearby = await client.get_messages(donor, ids=list(range(max(1, source.id - 10), source.id + 11)))
+        nearby = await read_retry(client.get_messages, donor, ids=list(range(max(1, source.id - 10), source.id + 11)))
         messages = sorted([m for m in nearby if m and getattr(m, "grouped_id", None) == group], key=lambda m: m.id)
         if not messages or any(not m.photo for m in messages):
             raise ValueError("Альбом содержит не только фото. Пост пропущен целиком.")
     if not 1 <= len(messages) <= 10:
         raise ValueError("Поддерживаются альбомы из 1–10 фотографий.")
-    data = [await client.download_media(m, file=bytes) for m in messages]
+    data = [await read_retry(client.download_media, m, file=bytes) for m in messages]
     for value in data:
         images.validate_image(value)
     return data
@@ -248,43 +250,6 @@ async def generate_album(job_id, user_id, data, models, payload, quality, stoppe
         images._busy = False
 
 
-async def new_posts(client, donor, cursor):
-    """Poll only after the last seen ID; wait for an album upload to settle."""
-    raw = await client.get_messages(donor, limit=100, min_id=cursor, reverse=True)
-    raw = sorted([m for m in raw if m and m.id > cursor], key=lambda m: m.id)
-    if not raw:
-        return [], cursor
-    last_date = getattr(raw[-1], "date", None)
-    if last_date:
-        if last_date.tzinfo is None:
-            last_date = last_date.replace(tzinfo=timezone.utc)
-        if (datetime.now(timezone.utc) - last_date).total_seconds() < 10:
-            return [], cursor
-    result, seen = [], set()
-    for index, message in enumerate(raw):
-        if message.id in seen or not message.photo:
-            continue
-        group = getattr(message, "grouped_id", None)
-        album = [m for m in raw if group and getattr(m, "grouped_id", None) == group] if group else [message]
-        seen.update(m.id for m in album)
-        caption = max(((m.text or "").strip() for m in album), key=len)
-        last_index = max(raw.index(m) for m in album)
-        if not caption and last_index + 1 < len(raw):
-            following = raw[last_index + 1]
-            if not following.media:
-                caption = (following.text or "").strip()
-        if len(caption) >= 10:
-            result.append({"id": album[0].id, "text": caption})
-    # If a capped page ends inside an album, defer that last group to the next poll.
-    next_cursor = raw[-1].id
-    if len(raw) == 100 and getattr(raw[-1], "grouped_id", None):
-        last_group = raw[-1].grouped_id
-        first_id = min(m.id for m in raw if getattr(m, "grouped_id", None) == last_group)
-        result = [post for post in result if post["id"] < first_id]
-        next_cursor = first_id - 1
-    return result, next_cursor
-
-
 async def post_stream(client, posts, req, cursors, manager, job_id):
     pending = list(posts)
     current = 0
@@ -304,7 +269,13 @@ async def post_stream(client, posts, req, cursors, manager, job_id):
         pending = []
         for donor in req.donors:
             channel = clean_channel(donor)
-            incoming, cursors[channel] = await new_posts(client, channel, cursors[channel])
+            if manager.get_state()["should_stop"]:
+                return
+            try:
+                incoming, cursors[channel] = await new_posts(client, channel, cursors[channel], photos_only=True)
+            except (ConnectionError, TimeoutError):
+                manager.add_log("Ошибка чтения", "", "error", {"donor": channel})
+                continue
             pending.extend((channel, post) for post in incoming)
         if not pending:
             for _ in range(30):
@@ -325,10 +296,12 @@ async def run(job_id, user_id, req, payload, models):
         posts = []
         cursors = {}
         for donor in req.donors:
+            channel = clean_channel(donor)
             if req.live_monitoring:
-                latest = await client.get_messages(clean_channel(donor), limit=1)
-                cursors[clean_channel(donor)] = latest[0].id if latest else 0
-            posts += [(clean_channel(donor), p) for p in await fetch_posts(donor, req.limit, user)]
+                batch, cursors[channel] = await snapshot(client, channel, req.limit, photos_only=True)
+            else:
+                batch = await fetch_posts(donor, req.limit, user)
+            posts.extend((channel, p) for p in batch)
         manager.update_state({"total": len(posts)})
         await update(job_id, total=len(posts))
         async for index, donor, post in post_stream(client, posts, req, cursors, manager, job_id):
@@ -340,7 +313,10 @@ async def run(job_id, user_id, req, payload, models):
             await update(job_id, current=index + 1, message=f"Товар {index + 1}/{total}: загрузка фото", generated_files=[])
             if req.filter_ads and any(word in post["text"].lower() for word in ("реклама", "подпишись")):
                 continue
-            data = await collect_album(client, donor, post)
+            if req.module == "store" and not prices(post["text"], req):
+                logs.insert(0, {"text": f"Товар {post['id']}: цена отсутствует или неоднозначна", "status": "skipped"})
+                await update(job_id, logs=logs[:50])
+                continue
             # Durable per-owner/donor/message/target history prevents repeat publication/spending.
             async with async_session() as db:
                 history = (await db.execute(select(ProductParserJob).where(ProductParserJob.user_id == user_id))).scalars().all()
@@ -352,8 +328,21 @@ async def run(job_id, user_id, req, payload, models):
             if not targets:
                 logs.insert(0, {"text": "Пропущен уже опубликованный товар", "status": "skipped"})
                 continue
+            try:
+                data = await collect_album(client, donor, post)
+            except (ValueError, ConnectionError, TimeoutError) as exc:
+                logs.insert(0, {"text": f"{donor} · {post['id']}: фото не загружены ({type(exc).__name__})",
+                                "status": "error"})
+                await update(job_id, logs=logs[:50])
+                continue
             # Text preparation must succeed before paid image edits.
-            text, article = await prepare_post(req, post, donor, user)
+            try:
+                text, article = await prepare_post(req, post, donor, user)
+            except UnsafeCard as exc:
+                logs.insert(0, {"text": f"Товар {post['id']}: {exc}", "status": "skipped"})
+                await update(job_id, logs=logs[:50])
+                continue
+            fingerprints = await asyncio.to_thread(image_keys, data) if article else []
             manager.update_state({"status_message": f"Товар {index + 1}: генерация {len(data)} фото"})
             paths = await generate_album(job_id, user_id, data, models, {**payload, "caption": post["text"]}, req.quality,
                                          lambda: manager.get_state()["should_stop"])
@@ -369,7 +358,10 @@ async def run(job_id, user_id, req, payload, models):
                 # Persist uncertainty before Telegram send. No automatic send retry.
                 await update(job_id, message=f"Отправка альбома в {destination}", pending_target=marker)
                 sent = await client.send_file(destination, [str(path) for path in paths], caption=text)
-                sent_id = sent[0].id if isinstance(sent, list) else sent.id
+                replies = sent if isinstance(sent, list) else [sent]
+                if len(replies) != len(paths) or not all(getattr(m, "id", None) for m in replies):
+                    raise ValueError("Telegram не подтвердил альбом целиком. Проверьте канал до повтора.")
+                sent_id = replies[0].id
                 published.add(marker)
                 await update(job_id, published=sorted(published), pending_target=None)
                 async with async_session() as db:
@@ -380,22 +372,22 @@ async def run(job_id, user_id, req, payload, models):
                     if article:
                         from database.models import ArticleItem
                         row = await db.get(ArticleItem, article)
+                        row.supplier_hashes = fingerprints
                         row.target_msg_id, row.target_channel = sent_id, destination
                         row.telegram_post_url = f"https://t.me/{destination.lstrip('@')}/{sent_id}"
                         row.media_urls = [str(item.id) for item in sent] if isinstance(sent, list) else [str(sent.id)]
+                    if req.module == "store" and req.sync_to_miniapp:
+                        from database.models import MiniAppPost
+                        calculated = prices(post["text"], req)
+                        db.add(MiniAppPost(title=text.splitlines()[0][:120], text=text,
+                                           price=f"{calculated['retail']} {req.currency}",
+                                           source_channel=donor, target_channel=destination,
+                                           category=category(post["text"]) or "Store",
+                                           media_urls=[str(m.id) for m in replies]))
                     await db.commit()
             if manager.get_state()["should_stop"]:
                 final = "stopped"
                 break
-            if req.module == "store" and req.sync_to_miniapp:
-                from database.models import MiniAppPost
-                from core.product_pricing import prices
-                calculated = prices(post["text"], req)
-                async with async_session() as db:
-                    db.add(MiniAppPost(title=text.splitlines()[0][:120], text=text,
-                                       price=f"{calculated['retail']} {req.currency}" if calculated else None,
-                                       source_channel=donor, target_channel=targets[0], category="Store", media_urls=[]))
-                    await db.commit()
             logs.insert(0, {"text": f"Товар {post['id']}: {len(paths)} фото", "status": "success"})
             await update(job_id, logs=logs[:50])
             if req.live_monitoring or index + 1 < len(posts):

@@ -1,162 +1,7 @@
-import { AppConfig, ProcessedPost, PricingRules } from '../types';
+import { AppConfig, ProcessedPost } from '../types';
 import { rewriteContent, SmartPricePayload } from './geminiService';
 
-export interface ExtractedPrices {
-  allPrices: number[];
-  maxPrice: number | null;
-  minPrice: number | null;
-  retailPrice: number | null;
-  wholesalePrice: number | null;
-  basePrice: number | null; // Всегда САМАЯ БОЛЬШАЯ сумма в исходном тексте
-}
-
-/**
- * Извлекает все цены из текста донора и отталкивается от САМОЙ БОЛЬШОЙ суммы.
- * Например, если в тексте "Опт: 1500, Дроп: 2200, Розница: 2500" -> basePrice = 2500.
- */
-export const extractDetailedPrices = (text: string): ExtractedPrices => {
-  if (!text) return { allPrices: [], maxPrice: null, minPrice: null, retailPrice: null, wholesalePrice: null, basePrice: null };
-
-  const found: number[] = [];
-
-  // 1. Поиск явной оптовой цены (например: "Оптом 2200", "Опт: 2200 руб", "от 5 шт 2200")
-  let explicitOpt: number | null = null;
-  const optMatch = text.match(/(?:оптом|опт|от\s*\d+\s*(?:шт|пар|ед|уп))\s*[:\-—]?\s*(\d[\d\s\.,]*)/i);
-  if (optMatch && optMatch[1]) {
-    const n = parseFloat(optMatch[1].replace(/\s+/g, '').replace(',', '.'));
-    if (!isNaN(n) && n >= 50 && n <= 10000000) {
-      explicitOpt = n;
-      found.push(n);
-    }
-  }
-
-  // 2. Поиск явной цены дропа (например: "Дроп: 2200", "Дропшиппинг 2200")
-  const dropMatch = text.match(/(?:дроп|дропшиппинг)\s*[:\-—]?\s*(\d[\d\s\.,]*)/i);
-  if (dropMatch && dropMatch[1]) {
-    const n = parseFloat(dropMatch[1].replace(/\s+/g, '').replace(',', '.'));
-    if (!isNaN(n) && n >= 50 && n <= 10000000) {
-      found.push(n);
-    }
-  }
-
-  // 3. Поиск явной розничной / основной цены (например: "Цена 2400", "Розница 2500", "Стоимость: 2400")
-  let explicitRetail: number | null = null;
-  const retailMatch = text.match(/(?:цена|стоимость|розница|в\s*розницу|прайс|штучно)\s*[:\-—]?\s*(\d[\d\s\.,]*)/i);
-  if (retailMatch && retailMatch[1]) {
-    const n = parseFloat(retailMatch[1].replace(/\s+/g, '').replace(',', '.'));
-    if (!isNaN(n) && n >= 50 && n <= 10000000) {
-      explicitRetail = n;
-      found.push(n);
-    }
-  }
-
-  // 4. Поиск чисел с валютой (руб, рублей, р, ₽, $, €)
-  const currencyRegex = /(\d[\d\s\.,]*)\s*(?:руб|рублей|р\b|₽|\$|€|usd)/gi;
-  let match;
-  while ((match = currencyRegex.exec(text)) !== null) {
-    if (match[1]) {
-      const n = parseFloat(match[1].replace(/\s+/g, '').replace(',', '.'));
-      if (!isNaN(n) && n >= 50 && n <= 10000000) {
-        found.push(n);
-      }
-    }
-  }
-
-  // 5. Поиск 3-6 значных чисел в тексте (цены без прямого указания слова "руб")
-  const genericNumRegex = /\b([1-9]\d{2,5})\b/g;
-  while ((match = genericNumRegex.exec(text)) !== null) {
-    const n = parseFloat(match[1]);
-    // Исключаем годы (2024, 2025, 2026, 2027) и размеры обуви/одежды (40-48)
-    if (n >= 150 && n <= 1000000 && ![2024, 2025, 2026, 2027].includes(n)) {
-      found.push(n);
-    }
-  }
-
-  const uniquePrices = Array.from(new Set(found)).sort((a, b) => a - b);
-  const maxPrice = uniquePrices.length > 0 ? uniquePrices[uniquePrices.length - 1] : null;
-  const minPrice = uniquePrices.length > 0 ? uniquePrices[0] : null;
-
-  // Базовая цена — ВСЕГДА САМАЯ БОЛЬШАЯ СУММА (maxPrice)
-  const basePrice = maxPrice;
-  const retailPrice = explicitRetail || maxPrice;
-  const wholesalePrice = explicitOpt || (uniquePrices.length > 1 ? minPrice : null);
-
-  return {
-    allPrices: uniquePrices,
-    maxPrice,
-    minPrice,
-    retailPrice,
-    wholesalePrice,
-    basePrice
-  };
-};
-
-export const extractPrice = (text: string): number | null => {
-  return extractDetailedPrices(text).basePrice;
-};
-
-/**
- * Расчет наценок: Опт, Дроп и Розница считаются напрямую от САМОЙ БОЛЬШОЙ базовой цены донора.
- * Например: исходная цена 1500 ₽, Опт +20% -> 1800 ₽, Дроп +30% -> 1950 ₽, Розница +50% -> 2250 ₽.
- */
-export const calculateSmartPrices = (
-  extracted: ExtractedPrices,
-  rules: PricingRules
-): SmartPricePayload | null => {
-  const base = extracted.basePrice;
-  if (!base) return null;
-
-  const mode = rules.mode || 'single';
-  const symbol = rules.currencySymbol || '₽';
-
-  if (mode === 'single') {
-    // Единая розничная цена с заданной наценкой к исходной цене
-    const markupPct = rules.singleMarkupPercent !== undefined
-      ? rules.singleMarkupPercent
-      : (rules.retailPercent !== undefined ? rules.retailPercent : 30);
-    const finalPrice = Math.round(base * (1 + markupPct / 100));
-    return {
-      mode: 'single',
-      retail: finalPrice,
-      singlePrice: finalPrice,
-      symbol
-    };
-  }
-
-  if (mode === 'opt_retail') {
-    // Опт и Розница рассчитываются напрямую от цены донора
-    const opt = Math.round(base * (1 + (rules.wholesalePercent !== undefined ? rules.wholesalePercent : 10) / 100));
-    const retail = Math.round(base * (1 + (rules.retailPercent !== undefined ? rules.retailPercent : 30) / 100));
-    return {
-      mode: 'opt_retail',
-      opt,
-      retail,
-      singlePrice: retail,
-      symbol
-    };
-  }
-
-  // mode === 'three_tier' — все 3 цены от исходной цены донора без каких-либо понижающих коэффициентов!
-  const opt = Math.round(base * (1 + (rules.wholesalePercent !== undefined ? rules.wholesalePercent : 20) / 100));
-  const drop = Math.round(base * (1 + (rules.dropPercent !== undefined ? rules.dropPercent : 30) / 100));
-  const retail = Math.round(base * (1 + (rules.retailPercent !== undefined ? rules.retailPercent : 50) / 100));
-  return {
-    mode: 'three_tier',
-    opt,
-    drop,
-    retail,
-    singlePrice: retail,
-    symbol
-  };
-};
-
-export const calculatePrices = (basePrice: number, rules: PricingRules) => {
-  return {
-    opt: Math.round(basePrice * (1 + (rules.wholesalePercent !== undefined ? rules.wholesalePercent : 20) / 100)),
-    drop: Math.round(basePrice * (1 + (rules.dropPercent !== undefined ? rules.dropPercent : 30) / 100)),
-    retail: Math.round(basePrice * (1 + (rules.retailPercent !== undefined ? rules.retailPercent : 50) / 100)),
-  };
-};
+import { apiService } from './apiService';
 
 /**
  * Абсолютная зачистка текста донора от телефонов, чужих ссылок, павильонов и рыночных маркеров.
@@ -263,8 +108,26 @@ export const processSinglePost = async (
   let errorMessage: string | undefined;
 
   // 1. Извлекаем цены донора из сырого текста ДО очистки
-  const extracted = isStoreMode || config.pricing?.mode ? extractDetailedPrices(rawText) : { allPrices: [], maxPrice: null, minPrice: null, retailPrice: null, wholesalePrice: null, basePrice: null };
-  const smartPrices = (isStoreMode || config.pricing?.mode) ? calculateSmartPrices(extracted, config.pricing) : null;
+  let smartPrices: SmartPricePayload | null = null;
+  let quoteRequest;
+  let originalPrice: number | null = null;
+  if (isStoreMode || config.pricing?.mode) {
+    const rules = config.pricing;
+    const mode = rules.mode || 'single';
+    const symbol = rules.currencySymbol || '₽';
+    quoteRequest = {
+      source: rawText, currency: symbol, price_mode: mode,
+      single_markup: rules.singleMarkupPercent ?? rules.retailPercent,
+      retail_markup: rules.retailPercent, wholesale_markup: rules.wholesalePercent,
+      drop_markup: rules.dropPercent,
+    };
+    const quote = await apiService.storePreview(JSON.stringify(quoteRequest));
+    if (quote.prices && quote.base) {
+      originalPrice = quote.base;
+      smartPrices = { mode, symbol, retail: quote.prices.retail, singlePrice: quote.prices.retail,
+        opt: quote.prices.wholesale, drop: quote.prices.drop };
+    } else if (isStoreMode) throw new Error(quote.error || 'Проверьте цену');
+  }
 
   // 2. Предварительная зачистка текста донора перед отправкой в AI (удаляем телефоны, ссылки, павильоны)
   const cleanInputText = sanitizeDonorContent(rawText, config.telegramBotToken);
@@ -279,7 +142,7 @@ export const processSinglePost = async (
     symbol: smartPrices.symbol,
   } : null;
 
-  const originalPrice = extracted.basePrice;
+
 
   const useOriginalOnError = config.useOriginalOnError !== undefined ? config.useOriginalOnError : true;
 
@@ -303,15 +166,11 @@ export const processSinglePost = async (
     }
   }
 
-  // Гарантируем, что в режиме магазина итоговые рассчитанные цены присутствуют в тексте
-  if (smartPrices && (!processedText.includes(smartPrices.symbol) || !aiSuccess)) {
-    if (smartPrices.mode === 'single' || (!smartPrices.opt && !smartPrices.drop)) {
-      processedText += `\n\n💰 Цена: ${smartPrices.retail || smartPrices.singlePrice} ${smartPrices.symbol}`;
-    } else if (smartPrices.mode === 'opt_retail') {
-      processedText += `\n\n📦 Опт: ${smartPrices.opt} ${smartPrices.symbol}\n🏷️ Розница: ${smartPrices.retail} ${smartPrices.symbol}`;
-    } else {
-      processedText += `\n\n📦 Опт: ${smartPrices.opt} ${smartPrices.symbol}\n🤝 Дроп: ${smartPrices.drop} ${smartPrices.symbol}\n🏷️ Розница: ${smartPrices.retail} ${smartPrices.symbol}`;
-    }
+  // Render the verified amounts even if AI returned a wrong number with a valid currency.
+  if (smartPrices && quoteRequest) {
+    const card = await apiService.storePreview(JSON.stringify({ ...quoteRequest, body: processedText }));
+    if (!card.text) throw new Error(card.error || 'Проверьте цену');
+    processedText = card.text;
   }
 
   // 4. Determine status
