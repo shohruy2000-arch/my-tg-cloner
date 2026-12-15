@@ -10,6 +10,10 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.orm import sessionmaker
+from core import recovery
+from database.models import Base, User
 from core.store_stream import channel_key, delivery_key, next_article_code, collect_posts, follow, new_posts, read_retry, snapshot, unique_channels
 from core.task_manager import BackgroundTaskManager
 
@@ -91,7 +95,16 @@ class Failure(Exception):
 
 
 class Delivery(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
+    async def asyncSetUp(self):
+        engine = create_async_engine("sqlite+aiosqlite://")
+        self.addAsyncCleanup(engine.dispose)
+        async with engine.begin() as db:
+            await db.run_sync(Base.metadata.create_all)
+        factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+        async with factory() as db:
+            db.add_all([User(id=str(i), phone_number=str(i)) for i in [1, 2]])
+            await db.commit()
+
         # Load the real endpoint without running server startup hooks or connecting to Telegram.
         tree = ast.parse((Path(__file__).resolve().parents[1]/"server.py").read_text(encoding="utf-8"))
         functions = []
@@ -110,7 +123,7 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
             path.write_bytes(b"test")
             return str(path)
         self.client.download_media.side_effect = download
-        env = dict(channel_key=channel_key, delivery_key=delivery_key, asyncio=asyncio, os=os, tempfile=tempfile, read_retry=read_retry,
+        env = dict(recovery=recovery, recovery_db=factory, channel_key=channel_key, delivery_key=delivery_key, asyncio=asyncio, os=os, tempfile=tempfile, read_retry=read_retry,
                    Depends=lambda x:None, get_current_user=None, SendRequest=NS, User=NS, Request=NS,
                    logger=MagicMock(), HTTPException=Failure, check_rate_limit=lambda r:None,
                    FloodWaitError=KeyError, UsernameNotOccupiedError=KeyError, UsernameInvalidError=KeyError,

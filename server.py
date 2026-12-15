@@ -59,6 +59,8 @@ from telethon.errors import (
     FloodWaitError,
 )
 from telegram_service.client import tg_manager, user_clients
+from core import recovery
+from database.session import async_session as recovery_db
 from database.session import init_db, get_db, get_system_user_id
 from database.models import Project, Donor, ProjectDonor, Post, User, ArticleItem, OrderBotConfig, Order, ParsedPostItem
 from core.ai_rewriter import call_gemini_with_retry, AIRewriteError
@@ -135,7 +137,16 @@ async def lifespan(app: FastAPI):
     except Exception as ob_err:
         logger.warning(f"Could not auto-start order bot: {ob_err}")
 
-    yield
+    if os.getenv("STORE_AUTO_RECOVERY", "true").lower() in ("1", "true", "yes"):
+        await restore_store_jobs()
+    try:
+        yield
+    finally:
+        # A server shutdown suspends jobs. Only an explicit stop deletes the checkpoint.
+        tasks = list(BACKGROUND_BATCH_WORKERS.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     if ORDER_BOT_PROCESS and ORDER_BOT_PROCESS.poll() is None:
         try:
@@ -595,7 +606,23 @@ from core.task_manager import task_managers
 BACKGROUND_BATCH_WORKERS: Dict[str, asyncio.Task] = {}
 
 
-async def _run_autonomous_batch_worker(user_id: str, payload: dict):
+async def restore_store_jobs():
+    for job in await recovery.recoverable(recovery_db):
+        uid = job.owner
+        if uid in BACKGROUND_BATCH_WORKERS:
+            continue
+        manager = task_managers.for_user(uid)
+        manager.start(module="store", targets=job.settings.get("targets", []))
+        for receipt in await recovery.unconfirmed(recovery_db, uid):
+            manager.add_log("Проверьте отправку", "", "error", {
+                "donor": receipt["source"], "id": receipt["id"],
+                "detail": f'{receipt["target"]}: нет подтверждения. Автоповтор отключён.'})
+        BACKGROUND_BATCH_WORKERS[uid] = asyncio.create_task(
+            _run_autonomous_batch_worker(uid, job.settings, job))
+        logger.info("Resuming store monitor for %s", uid)
+
+
+async def _run_autonomous_batch_worker(user_id: str, payload: dict, job=None):
     """
     Полностью автономный фоновый воркер парсинга на сервере.
     Работает независимо от браузера: можно закрыть вкладку, выйти с сайта или выключить телефон —
@@ -633,7 +660,7 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
         from database.session import async_session
         async with async_session() as db:
             user = await db.get(User, user_id)
-            if not user:
+            if not user or not user.is_active:
                 manager.update_state({"is_running": False, "status_message": "❌ Пользователь не найден"})
                 return
 
@@ -660,12 +687,18 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
         store_live = module == "store" and live_monitoring
         if store_live:
             client = await user_clients.get_client(user)
-        for source in sources:
-            if store_live:
-                batch, cursors[source] = await snapshot(client, source, limit)
-            else:
-                batch = await batch_fetch(FetchRequest(channel=source, limit=limit), user, None)
-            messages.extend((source, post) for post in batch)
+        if job and job.cursors:
+            cursors = dict(job.cursors)
+            messages = job.pending[job.position:]
+        else:
+            for source in sources:
+                if store_live:
+                    batch, cursors[source] = await snapshot(client, source, limit)
+                else:
+                    batch = await batch_fetch(FetchRequest(channel=source, limit=limit), user, None)
+                messages.extend((source, post) for post in batch)
+            if job:
+                await recovery.save_page(recovery_db, job, cursors, messages)
         total_msgs = len(messages)
         manager.update_state({"total": total_msgs})
 
@@ -689,17 +722,25 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
             nonlocal total_msgs
             for item in messages:
                 yield item
+                if job:
+                    await recovery.advance(recovery_db, job)
             if not store_live:
                 return
             # Reuse the store worker, including card settings, instead of creating
             # a generic project that drops all markups after the first batch.
             async def fetch_latest(channel, cursor):
-                return await new_posts(client, channel, cursor)
+                posts, end = await new_posts(client, channel, cursor)
+                if job and end > cursor:
+                    await recovery.save_page(recovery_db, job, {**cursors, channel: end},
+                                             [(channel, post) for post in posts])
+                return posts, end
             async for item in follow(sources, messages, fetch_latest, manager,
                                      max(60, interval_seconds), cursors=cursors):
                 total_msgs += 1
                 manager.update_state({"total": total_msgs})
                 yield item
+                if job:
+                    await recovery.advance(recovery_db, job)
 
         i = -1
         async for donor_clean, msg in message_stream():
@@ -711,11 +752,16 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
             msg_id = msg.get("id")
             item_label = "Товар" if module == "store" else "Пост"
 
-            pending_targets = [target for target in targets if
-                               delivery_key(user.id, target, donor_clean, msg_id) not in PUBLISHED_POST_KEYS]
+            pending_targets = []
+            for target in targets:
+                key = delivery_key(user.id, target, donor_clean, msg_id)
+                status = "sent" if key in PUBLISHED_POST_KEYS else await recovery.delivery_state(recovery_db, key)
+                if status == "unknown":
+                    manager.add_log(item_label, raw_text, "error", {"id": msg_id, "donor": donor_clean,
+                                    "detail": f"{target}: нет подтверждения Telegram. Проверьте канал вручную."})
+                elif not status:
+                    pending_targets.append(target)
             if not pending_targets:
-                manager.add_log(item_label, raw_text, "skipped_duplicate",
-                                {"id": msg_id, "donor": donor_clean, "detail": "Уже опубликовано во всех каналах"})
                 continue
 
             # Фильтр рекламы
@@ -749,80 +795,87 @@ async def _run_autonomous_batch_worker(user_id: str, payload: dict):
                 clean_input = description(clean_input, p_req.card)
             processed_text = clean_input
 
-            # Формируем промпт для AI рерайта
-            anti_donor_rules = (
-                "СТРОЖАЙШИЙ ЗАПРЕТ НА ДАННЫЕ И КОНТАКТЫ ДОНОРА:\n"
-                "1. Удали любые номера телефонов, ссылки, чужие аккаунты (@...) и контакты менеджеров.\n"
-                "2. Удали названия рынков, корпусов, линий и павильонов (Садовод, ТЯК, Люблино и т.д.).\n"
-                "3. Верни ТОЛЬКО готовый текст поста от первого лица нашего магазина без вступлений."
-            )
-
-            if module == "store":
-                price_instr = INSTRUCTION
-                base_p = custom_prompt or "Создай привлекательный продающий пост для нашего Telegram-магазина. Сделай текст структурированным, добавь эмодзи."
-                full_prompt = f"{base_p}\n\n{anti_donor_rules}\n\n{price_instr}"
+            if job and job.prepared:
+                processed_text = job.prepared["text"]
+                article_code = job.prepared["article"]
             else:
-                base_p = custom_prompt or "Перепиши этот пост для Telegram-канала. Сделай его ярким, вовлекающим и уникальным."
-                full_prompt = f"{base_p}\n\n{anti_donor_rules}"
+                # Формируем промпт для AI рерайта
+                anti_donor_rules = (
+                    "СТРОЖАЙШИЙ ЗАПРЕТ НА ДАННЫЕ И КОНТАКТЫ ДОНОРА:\n"
+                    "1. Удали любые номера телефонов, ссылки, чужие аккаунты (@...) и контакты менеджеров.\n"
+                    "2. Удали названия рынков, корпусов, линий и павильонов (Садовод, ТЯК, Люблино и т.д.).\n"
+                    "3. Верни ТОЛЬКО готовый текст поста от первого лица нашего магазина без вступлений."
+                )
 
-            try:
-                async with async_session() as db:
-                    rw_res = await ai_rewrite(
-                        RewriteRequest(
-                            text=clean_input,
-                            prompt=full_prompt,
-                            mode="product" if module == "store" else "news"
-                        ),
-                        db,
-                        user
-                    )
-                    if rw_res and rw_res.get("rewritten_text"):
-                        processed_text = sanitize_donor_text(rw_res["rewritten_text"], allowed_bot=bot_username)
-            except Exception as ai_err:
-                logger.warning(f"[AutonomousWorker] AI rewrite fallback for post {msg_id}: {ai_err}")
-                processed_text = clean_input
+                if module == "store":
+                    price_instr = INSTRUCTION
+                    base_p = custom_prompt or "Создай привлекательный продающий пост для нашего Telegram-магазина. Сделай текст структурированным, добавь эмодзи."
+                    full_prompt = f"{base_p}\n\n{anti_donor_rules}\n\n{price_instr}"
+                else:
+                    base_p = custom_prompt or "Перепиши этот пост для Telegram-канала. Сделай его ярким, вовлекающим и уникальным."
+                    full_prompt = f"{base_p}\n\n{anti_donor_rules}"
 
-            if p_req:
-                processed_text = render_card(processed_text, raw_text, p_req, calculated)
-
-            if manager.get_state()["should_stop"]:
-                break
-
-            # Создание артикула (для магазина)
-            article_code = ""
-            if module == "store" and create_articles:
                 try:
                     async with async_session() as db:
-                        art_res = await create_article(
-                            ArticleCreateRequest(
-                                title=processed_text.split("\n")[0][:120] or f"Товар #{i + 1}",
-                                description=processed_text,
-                                original_text=raw_text,
-                                price=f"{calculated['retail']} {currency}" if calculated.get("retail") else None,
-                                wholesale_price=f"{calculated['wholesale']} {currency}" if calculated.get("wholesale") else None,
-                                drop_price=f"{calculated['drop']} {currency}" if calculated.get("drop") else None,
-                                currency=currency,
-                                source_channel=donor_clean,
-                                target_channel=targets[0],
-                                category=card_category(raw_text) or "Товар",
-                                article_prefix=article_prefix or "ART",
-                                source_msg_id=msg_id,
+                        rw_res = await ai_rewrite(
+                            RewriteRequest(
+                                text=clean_input,
+                                prompt=full_prompt,
+                                mode="product" if module == "store" else "news"
                             ),
                             db,
                             user
                         )
-                        article_code = art_res.get("article_code") or ""
-                except Exception as art_err:
-                    logger.warning(f"[AutonomousWorker] Failed to create article: {art_err}")
-                if not article_code:
-                    manager.add_log(item_label, raw_text, "error", {"id": msg_id, "donor": donor_clean,
-                                    "detail": "Не удалось создать артикул. Публикация отменена."})
-                    continue
+                        if rw_res and rw_res.get("rewritten_text"):
+                            processed_text = sanitize_donor_text(rw_res["rewritten_text"], allowed_bot=bot_username)
+                except Exception as ai_err:
+                    logger.warning(f"[AutonomousWorker] AI rewrite fallback for post {msg_id}: {ai_err}")
+                    processed_text = clean_input
 
-            if article_code:
-                processed_text += f"\n\n🏷️ **Артикул:** `{article_code}`"
-                if bot_username:
-                    processed_text += f"\n👉 [🛒 Чтобы заказать — нажмите сюда](https://t.me/{bot_username}?start={article_code})"
+                if p_req:
+                    processed_text = render_card(processed_text, raw_text, p_req, calculated)
+
+                if manager.get_state()["should_stop"]:
+                    break
+
+                # Создание артикула (для магазина)
+                article_code = ""
+                if module == "store" and create_articles:
+                    try:
+                        async with async_session() as db:
+                            art_res = await create_article(
+                                ArticleCreateRequest(
+                                    title=processed_text.split("\n")[0][:120] or f"Товар #{i + 1}",
+                                    description=processed_text,
+                                    original_text=raw_text,
+                                    price=f"{calculated['retail']} {currency}" if calculated.get("retail") else None,
+                                    wholesale_price=f"{calculated['wholesale']} {currency}" if calculated.get("wholesale") else None,
+                                    drop_price=f"{calculated['drop']} {currency}" if calculated.get("drop") else None,
+                                    currency=currency,
+                                    source_channel=donor_clean,
+                                    target_channel=targets[0],
+                                    category=card_category(raw_text) or "Товар",
+                                    article_prefix=article_prefix or "ART",
+                                    source_msg_id=msg_id,
+                                ),
+                                db,
+                                user
+                            )
+                            article_code = art_res.get("article_code") or ""
+                    except Exception as art_err:
+                        logger.warning(f"[AutonomousWorker] Failed to create article: {art_err}")
+                    if not article_code:
+                        manager.add_log(item_label, raw_text, "error", {"id": msg_id, "donor": donor_clean,
+                                        "detail": "Не удалось создать артикул. Публикация отменена."})
+                        continue
+
+                if article_code:
+                    processed_text += f"\n\n🏷️ **Артикул:** `{article_code}`"
+                    if bot_username:
+                        processed_text += f"\n👉 [🛒 Чтобы заказать — нажмите сюда](https://t.me/{bot_username}?start={article_code})"
+
+                if job:
+                    await recovery.write(recovery_db, job, prepared={"text": processed_text, "article": article_code})
 
             if manager.get_state()["should_stop"]:
                 break
@@ -1020,11 +1073,20 @@ async def store_preview(req: StorePreview, current_user: User = Depends(get_curr
 @app.get("/api/tasks/status")
 async def get_tasks_status(current_user: User = Depends(get_current_user)):
     """Получает статус текущей активной задачи парсинга (для телефона и ПК)."""
-    return task_managers.for_user(current_user.id).get_state()
+    state = task_managers.for_user(current_user.id).get_state()
+    if not state["is_running"]:
+        state["unconfirmed"] = await recovery.unconfirmed(recovery_db, str(current_user.id))
+    return state
 
 
 @app.post("/api/tasks/start")
 async def start_tasks(data: dict = None, current_user: User = Depends(get_current_user)):
+    from core.product_parser import start_lock
+    async with start_lock:
+        return await _start_tasks(data, current_user)
+
+
+async def _start_tasks(data: dict = None, current_user: User = Depends(get_current_user)):
     """
     Запускает автономную задачу парсинга на сервере (или сбрасывает флаг остановки).
     Если передан run_on_server=True, задача выполняется полностью в фоне на сервере!
@@ -1039,10 +1101,9 @@ async def start_tasks(data: dict = None, current_user: User = Depends(get_curren
             PriceSettings.model_validate(data)
         except ValidationError:
             raise HTTPException(422, "Проверьте наценки, валюту и порядок порогов.")
-    # Если предыдущий фоновый воркер ещё висит — отменяем его перед стартом нового
-    old_worker = BACKGROUND_BATCH_WORKERS.pop(uid, None)
+    old_worker = BACKGROUND_BATCH_WORKERS.get(uid)
     if old_worker and not old_worker.done():
-        old_worker.cancel()
+        raise HTTPException(409, "Сначала остановите активное задание.")
 
     payload = data or {}
     task_manager = task_managers.for_user(current_user.id)
@@ -1050,6 +1111,9 @@ async def start_tasks(data: dict = None, current_user: User = Depends(get_curren
     donor_first = donors_list[0] if donors_list else ""
     total_limit = int(payload.get("limit") or payload.get("total") or 0)
 
+    if payload.get("run_on_server") and (not donors_list or not payload.get("targets")):
+        raise HTTPException(422, "Укажите источники и целевые каналы.")
+    job = await recovery.configure(recovery_db, uid, payload)
     task_manager.start(
         module=payload.get("module", "store"),
         donor=donor_first,
@@ -1058,7 +1122,7 @@ async def start_tasks(data: dict = None, current_user: User = Depends(get_curren
     )
 
     if payload.get("run_on_server"):
-        worker_task = asyncio.create_task(_run_autonomous_batch_worker(uid, payload))
+        worker_task = asyncio.create_task(_run_autonomous_batch_worker(uid, payload, job))
         BACKGROUND_BATCH_WORKERS[uid] = worker_task
         logger.info(f"[TaskManager] Autonomous server batch worker started for user {current_user.phone_number} (module: {payload.get('module')}, limit: {total_limit})")
     else:
@@ -1079,6 +1143,12 @@ async def sync_tasks_status(data: dict, current_user: User = Depends(get_current
 
 @app.post("/api/tasks/stop")
 async def stop_tasks(current_user: User = Depends(get_current_user)):
+    from core.product_parser import start_lock
+    async with start_lock:
+        return await _stop_tasks(current_user)
+
+
+async def _stop_tasks(current_user: User = Depends(get_current_user)):
     """Мгновенно останавливает активную задачу с любого устройства (ПК или телефон)."""
     uid = str(current_user.id)
     task_manager = task_managers.for_user(current_user.id)
@@ -1086,6 +1156,8 @@ async def stop_tasks(current_user: User = Depends(get_current_user)):
     bg_worker = BACKGROUND_BATCH_WORKERS.pop(uid, None)
     if bg_worker and not bg_worker.done():
         bg_worker.cancel()
+        await asyncio.gather(bg_worker, return_exceptions=True)
+    await recovery.configure(recovery_db, uid)
     logger.info(f"[TaskManager] Task stopped by user {current_user.phone_number}")
     return {"status": "stopped", "state": task_manager.get_state()}
 
@@ -1101,6 +1173,7 @@ async def logout(
     response.delete_cookie(key=COOKIE_NAME, samesite="lax")
     try:
         current_user = await get_current_user(access_token, authorization)
+        await stop_tasks(current_user)
         await user_clients.disconnect_user(current_user.id)
     except HTTPException:
         pass
@@ -1302,6 +1375,12 @@ async def _send_once(req, client, scope):
             logger.info(f"[Deduplication] Skip duplicate post key: {msg_key}")
             return {"status": "skipped", "reason": "duplicate", "detail": "Пост с таким ID уже публиковался ранее"}
 
+        if msg_key:
+            state = await recovery.delivery_state(recovery_db, msg_key)
+            if state == "sent":
+                return {"status": "skipped", "reason": "duplicate", "detail": "Уже отправлено в этот канал"}
+            if state == "unknown":
+                raise ValueError("Нет подтверждения Telegram. Проверьте целевой канал перед повтором.")
         if text_hash and text_hash in PUBLISHED_TEXT_HASHES:
             logger.info(f"[Deduplication] Skip duplicate text hash")
             return {"status": "skipped", "reason": "duplicate", "detail": "Идентичный пост уже публиковался ранее"}
@@ -1388,9 +1467,9 @@ async def _send_once(req, client, scope):
                             if len(media_files) != len(grouped_msgs):
                                 raise ValueError("Неполный альбом после обработки")
                             if len(media_files) == 1:
-                                sent_res = await client.send_file(clean_dest, media_files[0], caption=req.text, buttons=buttons)
+                                sent_res = await recovery.send_guarded(recovery_db, msg_key, client.send_file, clean_dest, media_files[0], caption=req.text, buttons=buttons)
                             else:
-                                sent_res = await client.send_file(clean_dest, media_files, caption=req.text)
+                                sent_res = await recovery.send_guarded(recovery_db, msg_key, client.send_file, clean_dest, media_files, caption=req.text)
 
                             sent_msg_ids = []
                             sent_msg_id = None
@@ -1535,7 +1614,7 @@ async def _send_once(req, client, scope):
                 logger.warning("Ошибка обработки медиа %s. Повторная отправка отключена.", req.msg_id)
                 raise
 
-        sent_txt_res = await client.send_message(clean_dest, req.text, buttons=buttons)
+        sent_txt_res = await recovery.send_guarded(recovery_db, msg_key, client.send_message, clean_dest, req.text, buttons=buttons)
         sent_msg_id = getattr(sent_txt_res, "id", None)
         if not sent_msg_id:
             raise ValueError("Telegram не подтвердил отправку")

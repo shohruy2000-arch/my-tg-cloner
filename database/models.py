@@ -376,3 +376,26 @@ class ParsedPostItem(Base):
 
 
 
+
+
+class StoreMonitor(Base):
+    """One recoverable server-side store job per account, single worker deployment."""
+    __tablename__ = "store_monitors"
+    owner = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    generation = Column(String(36), nullable=False)
+    settings = Column(JSON, nullable=False)
+    cursors = Column(JSON, nullable=False, default=dict)
+    pending = Column(JSON, nullable=False, default=list)
+    position = Column(Integer, nullable=False, default=0)
+    prepared = Column(JSON, nullable=True)
+
+
+class StoreDelivery(Base):
+    """A pending row means the remote outcome must be checked before resending."""
+    __tablename__ = "store_deliveries"
+    owner = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    target = Column(String(256), primary_key=True)
+    source = Column(String(256), primary_key=True)
+    source_id = Column(BigInteger, primary_key=True)
+    sent_id = Column(BigInteger, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
